@@ -131,6 +131,26 @@ pub fn shell_command(line: &str) -> Command {
     cmd
 }
 
+/// Windows: the PATH in the registry, where an install (winget, Go…) adds its folder;
+/// the app keeps the one it started with. Elsewhere: nothing more.
+pub fn path_since_launch() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+        let keys = [CURRENT_USER.open("Environment"), LOCAL_MACHINE.open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")];
+        let paths: Vec<String> = keys.into_iter().filter_map(|k| k.ok()?.get_string("Path").ok()).collect();
+        paths.iter().flat_map(|p| p.split(';')).filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(expand_vars(d.trim()))).collect()
+    }
+    #[cfg(not(windows))]
+    vec![]
+}
+
+/// `%USERPROFILE%\go\bin` → `C:\Users\x\go\bin` (the registry keeps them unexpanded).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_vars(s: &str) -> String {
+    s.split('%').enumerate().map(|(i, part)| if i % 2 == 1 { std::env::var(part).unwrap_or_else(|_| format!("%{part}%")) } else { part.to_string() }).collect()
+}
+
 /// Discards a program's input file (sqlite3's -init).
 pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -187,5 +207,10 @@ mod tests {
         assert_eq!(executable_in(&dir, "absent"), None);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(home().is_absolute());
+        assert_eq!(expand_vars("%AKOLADE_ABSENT%/a"), "%AKOLADE_ABSENT%/a");
+        assert_eq!(expand_vars("b/c"), "b/c");
+        if cfg!(windows) {
+            assert!(path_since_launch().iter().any(|d| d.is_absolute() && !d.to_string_lossy().contains('%')));
+        }
     }
 }

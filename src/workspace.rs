@@ -1607,7 +1607,8 @@ impl Workspace {
                 let note = match result {
                     Ok(out) if out.status.success() => Notification::success(format!("Plugin {name} {done}.")),
                     Ok(out) => {
-                        let err = String::from_utf8_lossy(&out.stderr);
+                        // winget writes its errors on stdout.
+                        let err = String::from_utf8_lossy(if out.stderr.iter().all(u8::is_ascii_whitespace) { &out.stdout } else { &out.stderr });
                         let reason = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erreur inconnue").trim().to_string();
                         Notification::error(format!("{doing} du plugin {name} impossible : {reason}"))
                     }

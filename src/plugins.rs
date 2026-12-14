@@ -67,7 +67,7 @@ pub fn plugins() -> Vec<Plugin> {
                     plugin.programs.push(server.program);
                 }
             }
-            None => out.push(Plugin { languages: vec![lang], programs: vec![server.program], install: server.install, formatter: None, linter: None }),
+            None => out.push(Plugin { languages: vec![lang], programs: vec![server.program], install: for_os(server.install, server.program, cfg!(windows)), formatter: None, linter: None }),
         }
     }
     out
@@ -79,7 +79,7 @@ pub fn formatters() -> Vec<Plugin> {
         .map(|f| Plugin {
             languages: f.languages.iter().filter_map(|name| LANGUAGES.iter().find(|l| l.name == *name)).collect(),
             programs: vec![f.program],
-            install: f.install,
+            install: for_os(f.install, f.program, cfg!(windows)),
             formatter: Some(f),
             linter: None,
         })
@@ -92,7 +92,7 @@ pub fn linters() -> Vec<Plugin> {
         .map(|l| Plugin {
             languages: l.languages.iter().filter_map(|name| LANGUAGES.iter().find(|lang| lang.name == *name)).collect(),
             programs: vec![l.program],
-            install: l.install,
+            install: for_os(l.install, l.program, cfg!(windows)),
             formatter: None,
             linter: Some(l),
         })
@@ -132,18 +132,16 @@ impl Plugin {
     }
 
     pub fn source(&self) -> &'static str {
-        if let Some(f) = self.formatter {
-            return f.source;
-        }
-        if let Some(l) = self.linter {
-            return l.source;
-        }
         match self.install {
             Some(i) if i.starts_with("npm ") => "npm",
             Some(i) if i.starts_with("brew ") => "Homebrew",
+            Some(i) if i.starts_with("winget ") => "winget",
+            Some(i) if i.starts_with("go ") => "Go",
+            Some(i) if i.starts_with("rustup ") => "rustup",
             Some(i) if i.starts_with("xcode-select") => "Outils Xcode",
             Some(i) if i.starts_with("dotnet ") => ".NET",
-            _ => "installation manuelle",
+            // A toolchain's own ("fourni avec Rust"); Homebrew's when Homebrew is not there (Windows).
+            _ => self.formatter.map(|f| f.source).or(self.linter.map(|l| l.source)).filter(|s| *s != "Homebrew").unwrap_or("installation manuelle"),
         }
     }
 
@@ -182,6 +180,36 @@ impl Found {
 
     fn available(&self, t: &Tool) -> bool {
         self.tools.contains(t.id)
+    }
+}
+
+/// Homebrew and Xcode are macOS's: on Windows the same program comes from winget
+/// or its toolchain when they have it, else it is installed by hand.
+fn for_os(install: Option<&'static str>, program: &str, windows: bool) -> Option<&'static str> {
+    macro_rules! winget {
+        ($id:literal) => {
+            Some(concat!("winget install --exact --id ", $id, " --accept-source-agreements --accept-package-agreements --disable-interactivity"))
+        };
+    }
+    let install = install?;
+    if !windows || !(install.starts_with("brew ") || install.starts_with("xcode-select")) {
+        return Some(install);
+    }
+    // By program: C and Swift share `xcode-select --install`.
+    match program {
+        "ruff" => winget!("astral-sh.ruff"),
+        "shellcheck" => winget!("koalaman.shellcheck"),
+        "shfmt" => winget!("mvdan.shfmt"),
+        "hadolint" => winget!("hadolint.hadolint"),
+        "clangd" => winget!("LLVM.clangd"),
+        "terraform-ls" => winget!("Hashicorp.TerraformLanguageServer"),
+        "lua-language-server" => winget!("LuaLS.lua-language-server"),
+        "zls" => winget!("zigtools.zls"),
+        "sourcekit-lsp" | "swift-format" => winget!("Swift.Toolchain"),
+        "gopls" => Some("go install golang.org/x/tools/gopls@latest"),
+        "rust-analyzer" => Some("rustup component add rust-analyzer"),
+        // Not in winget (LLVM's own installer leaves clang-format out of PATH).
+        _ => None,
     }
 }
 
@@ -876,7 +904,7 @@ mod tests {
         assert_eq!(find("Python").source(), "npm");
         assert_eq!(find("JSON").engine(), "vscode-langservers-extracted");
         assert_eq!(find("C").engine(), "clangd");
-        assert_eq!(find("Rust").source(), "Homebrew");
+        assert_eq!(find("Rust").source(), if cfg!(windows) { "rustup" } else { "Homebrew" });
     }
 
     #[test]
@@ -894,6 +922,42 @@ mod tests {
         assert_eq!(npm_uninstall("npm install --prefix {dir} typescript-language-server typescript@5").as_deref(), Some("npm uninstall --prefix {dir} typescript-language-server typescript"));
         assert_eq!(npm_uninstall("npm install --prefix {dir} @scope/pkg@2").as_deref(), Some("npm uninstall --prefix {dir} @scope/pkg"));
         assert_eq!(npm_uninstall("brew install gopls"), None);
+    }
+
+    /// Every plugin's own install and program, before `for_os`.
+    fn raw() -> Vec<(Option<&'static str>, &'static str)> {
+        let servers = LANGUAGES.iter().filter_map(|l| l.server.as_ref()).map(|s| (s.install, s.program));
+        servers.chain(FORMATTERS.iter().map(|f| (f.install, f.program))).chain(LINTERS.iter().map(|l| (l.install, l.program))).collect()
+    }
+
+    #[test]
+    fn macos_keeps_every_install_as_written() {
+        for (install, program) in raw() {
+            assert_eq!(for_os(install, program, false), install, "{program}");
+        }
+        // The source shown is still the one written beside the formatter or linter.
+        for p in formatters().into_iter().chain(linters()) {
+            let raw = p.formatter.map_or_else(|| p.linter.unwrap().install, |f| f.install);
+            let written = p.formatter.map_or_else(|| p.linter.unwrap().source, |f| f.source);
+            assert_eq!(Plugin { install: raw, ..p.clone() }.source(), written, "{}", p.name());
+        }
+    }
+
+    #[test]
+    fn windows_offers_no_homebrew_or_xcode_and_only_these_are_by_hand() {
+        let mut by_hand = vec![];
+        for (install, program) in raw() {
+            match for_os(install, program, true) {
+                Some(i) => assert!(!i.starts_with("brew ") && !i.starts_with("xcode-select"), "{program}: {i}"),
+                None if install.is_some() => by_hand.push(program),
+                None => {}
+            }
+        }
+        by_hand.sort();
+        assert_eq!(by_hand, ["clang-format", "elixir-ls", "jdtls", "kotlin-language-server"]);
+        assert_eq!(for_os(Some("xcode-select --install"), "sourcekit-lsp", true), for_os(Some("brew install swift-format"), "swift-format", true));
+        let shellcheck = linters().into_iter().find(|p| p.name() == "ShellCheck").unwrap();
+        assert_eq!(shellcheck.source(), if cfg!(windows) { "winget" } else { "Homebrew" });
     }
 
     #[test]

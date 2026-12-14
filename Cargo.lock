@@ -76,6 +76,7 @@ dependencies = [
  "tree-sitter-lua",
  "tree-sitter-php",
  "tree-sitter-powershell",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]

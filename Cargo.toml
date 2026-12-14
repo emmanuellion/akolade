@@ -7,6 +7,10 @@ edition = "2024"
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
+# Windows: the PATH an install wrote since launch (already in the tree through GPUI).
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
+
 [dependencies]
 # runtime_shaders: no Xcode needed (Metal shaders compiled at launch).
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

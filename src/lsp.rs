@@ -89,7 +89,7 @@ pub fn servers_dir() -> PathBuf {
 pub fn find_program(program: &str) -> Option<PathBuf> {
     let ours = servers_dir().join("node_modules/.bin");
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::iter::once(ours).chain(std::env::split_paths(&path)).find_map(|dir| crate::platform::executable_in(&dir, program))
+    std::iter::once(ours).chain(std::env::split_paths(&path)).chain(crate::platform::path_since_launch()).find_map(|dir| crate::platform::executable_in(&dir, program))
 }
 
 /// `file://` URI, percent-encoded.
