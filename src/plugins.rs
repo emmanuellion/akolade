@@ -214,6 +214,17 @@ fn for_os(install: Option<&'static str>, program: &str, windows: bool) -> Option
     }
 }
 
+/// Where to get a plugin that no command installs here (Windows: not in winget).
+fn manual_page(program: &str) -> Option<&'static str> {
+    match program {
+        "jdtls" => Some("https://github.com/eclipse-jdtls/eclipse.jdt.ls"),
+        "kotlin-language-server" => Some("https://github.com/fwcd/kotlin-language-server#getting-started"),
+        "elixir-ls" => Some("https://github.com/elixir-lsp/elixir-ls#detailed-installation-instructions"),
+        "clang-format" => Some("https://github.com/llvm/llvm-project/releases"),
+        _ => None,
+    }
+}
+
 /// `npm install --prefix {dir} a b@5` → `npm uninstall --prefix {dir} a b`.
 fn npm_uninstall(install: &str) -> Option<String> {
     let packages = install.strip_prefix("npm install --prefix {dir} ")?;
@@ -468,7 +479,17 @@ impl PluginsView {
                                     let _ = ws.update(cx, |ws, cx| ws.plugin_job(&job, true, window, cx));
                                 }),
                         ),
-                        (false, None, _) => this.child(div().text_size(r(12.)).text_color(theme.muted_foreground).child(format!("À installer : {id}"))),
+                        (false, None, _) => match manual_page(id) {
+                            Some(url) => this.child(
+                                button(SharedString::from(format!("page-{id}")))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("Page d'installation")
+                                    .on_click(move |_, _, _| _ = crate::platform::open(url)),
+                            ),
+                            None => this.child(div().text_size(r(12.)).text_color(theme.muted_foreground).child(format!("À installer : {id}"))),
+                        },
                     }),
             )
     }
@@ -906,6 +927,16 @@ mod tests {
         assert_eq!(find("JSON").engine(), "vscode-langservers-extracted");
         assert_eq!(find("C").engine(), "clangd");
         assert_eq!(find("Rust").source(), if cfg!(windows) { "rustup" } else { "Homebrew" });
+    }
+
+    #[test]
+    fn manual_plugins_say_where_to_get_them() {
+        // Installed by hand on Windows: each says where from.
+        for (install, program) in raw() {
+            if install.is_some() && for_os(install, program, true).is_none() {
+                assert!(manual_page(program).is_some_and(|u| u.starts_with("https://")), "{program}");
+            }
+        }
     }
 
     #[test]
