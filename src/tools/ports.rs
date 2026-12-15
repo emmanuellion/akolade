@@ -1,7 +1,7 @@
-//! "Ports ouverts": the programs listening on a TCP port (`lsof`), to open in
-//! the browser or stop.
+//! "Ports ouverts": the programs listening on a TCP port (`lsof`; `netstat` on
+//! Windows), to open in the browser or stop.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use gpui::{Context, FontWeight, InteractiveElement, IntoElement, ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder};
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, WindowExt, h_flex, notification::Notification, v_flex};
@@ -45,7 +45,39 @@ pub fn parse_lsof(out: &str) -> Vec<Listener> {
     list
 }
 
+/// `netstat -ano` (Windows): a TCP socket whose remote end is `:0` listens (the state's
+/// word is translated, the addresses are not). Names from `tasklist /fo csv /nh`.
+pub fn parse_netstat(netstat: &str, tasklist: &str) -> Vec<Listener> {
+    let names: HashMap<u32, String> = tasklist
+        .lines()
+        .filter_map(|l| {
+            let mut fields = l.trim().split("\",\"");
+            let name = fields.next()?.trim_start_matches('"');
+            Some((fields.next()?.parse().ok()?, name.trim_end_matches(".exe").to_string()))
+        })
+        .collect();
+    let mut list: Vec<Listener> = vec![];
+    for line in netstat.lines() {
+        let [proto, local, remote, _state, pid] = line.split_whitespace().collect::<Vec<_>>()[..] else { continue };
+        let (Some((address, port)), Ok(pid)) = (local.rsplit_once(':'), pid.parse()) else { continue };
+        let Ok(port) = port.parse() else { continue };
+        if proto != "TCP" || !remote.ends_with(":0") || list.iter().any(|l| l.pid == pid && l.port == port) {
+            continue;
+        }
+        let address = if matches!(address, "0.0.0.0" | "[::]") { "*" } else { address };
+        let command = names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"));
+        list.push(Listener { port, address: address.to_string(), pid, command });
+    }
+    list.sort_by_key(|l| (l.port, l.pid));
+    list
+}
+
 pub fn listeners() -> Result<Vec<Listener>, String> {
+    if cfg!(windows) {
+        let netstat = crate::platform::command("netstat").args(["-ano"]).output().map_err(|e| format!("netstat : {e}"))?;
+        let tasklist = crate::platform::command("tasklist").args(["/fo", "csv", "/nh"]).output().map_err(|e| format!("tasklist : {e}"))?;
+        return Ok(parse_netstat(&String::from_utf8_lossy(&netstat.stdout), &String::from_utf8_lossy(&tasklist.stdout)));
+    }
     let out = crate::platform::command("lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]).output().map_err(|e| format!("lsof : {e}"))?;
     // Exit code 1 with no output: nothing listens.
     Ok(parse_lsof(&String::from_utf8_lossy(&out.stdout)))
@@ -208,5 +240,17 @@ mod tests {
         assert_eq!((list[0].port, list[0].pid, list[0].command.as_str(), list[0].address.as_str()), (3000, 501, "node", "*"));
         assert_eq!((list[1].port, list[1].address.as_str()), (5432, "127.0.0.1"));
         assert!(parse_lsof("").is_empty());
+    }
+
+    #[test]
+    fn netstat_output_gives_one_entry_per_program_and_port() {
+        // A French Windows: the state is translated, the addresses are not.
+        let netstat = "\r\nConnexions actives\r\n\r\n  Proto  Adresse locale         Adresse distante       État\r\n  TCP    0.0.0.0:3000           0.0.0.0:0              LISTENING       501\r\n  TCP    [::]:3000              [::]:0                 LISTENING       501\r\n  TCP    127.0.0.1:5432         0.0.0.0:0              LISTENING       88\r\n  TCP    127.0.0.1:5432         127.0.0.1:50110        ESTABLISHED     88\r\n  UDP    0.0.0.0:5353           *:*                                    77\r\n";
+        let tasklist = "\"node.exe\",\"501\",\"Console\",\"1\",\"50 000 Ko\"\r\n\"postgres.exe\",\"88\",\"Services\",\"0\",\"9 000 Ko\"\r\n";
+        let list = parse_netstat(netstat, tasklist);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].port, list[0].pid, list[0].command.as_str(), list[0].address.as_str()), (3000, 501, "node", "*"));
+        assert_eq!((list[1].port, list[1].command.as_str(), list[1].address.as_str()), (5432, "postgres", "127.0.0.1"));
+        assert_eq!(parse_netstat("  TCP    0.0.0.0:80   0.0.0.0:0   LISTENING   4\r\n", "")[0].command, "PID 4", "a name tasklist did not give");
     }
 }
