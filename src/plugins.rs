@@ -214,6 +214,11 @@ fn for_os(install: Option<&'static str>, program: &str, windows: bool) -> Option
     }
 }
 
+/// The search (lowercased) is in one of these words; an empty one is in all.
+fn found_in(query: &str, words: &[&str]) -> bool {
+    query.is_empty() || words.iter().any(|w| w.to_lowercase().contains(query))
+}
+
 /// Where to get a plugin that no command installs here (Windows: not in winget).
 fn manual_page(program: &str) -> Option<&'static str> {
     match program {
@@ -715,49 +720,39 @@ impl PluginsView {
                     .child(div().text_size(r(12.)).text_color(muted).child("Coupe ou rallume d'un coup tous les plugins de complétion.")),
             )
     }
-}
 
-impl Render for PluginsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let jobs = self.workspace.upgrade().map_or(0, |w| w.read(cx).plugin_jobs.len());
-        if jobs != self.jobs {
-            self.jobs = jobs;
-            self.look_again(cx);
-        }
-        let query = self.search.read(cx).value().trim().to_lowercase();
-        let matches = |words: &[&str]| query.is_empty() || words.iter().any(|w| w.to_lowercase().contains(&query));
+    /// The plugins the search finds, by name; installed or not looked up once each (PATH lookups).
+    fn listed(&self, list: Vec<Plugin>, query: &str) -> Vec<(Plugin, bool)> {
         let keep = |p: &Plugin| {
             let mut words = vec![p.name(), p.engine()];
             words.extend(p.languages.iter().map(|l| l.name.to_string()));
             words.extend(p.formatter.map(|f| f.about.to_string()));
             words.extend(p.linter.map(|l| l.about.to_string()));
-            matches(&words.iter().map(String::as_str).collect::<Vec<_>>())
+            found_in(query, &words.iter().map(String::as_str).collect::<Vec<_>>())
         };
+        let mut list: Vec<(Plugin, bool)> = list.into_iter().filter(keep).map(|p| {
+            let i = self.found.installed(&p);
+            (p, i)
+        }).collect();
+        list.sort_by_cached_key(|(p, _)| crate::ui::sort_key(&p.name()));
+        list
+    }
+
+    /// The store's cards by section, for the search typed; and the counts of the side bar.
+    fn sections(&self, query: &str, cx: &mut Context<Self>) -> (Vec<(Category, Vec<Stateful<Div>>)>, [usize; 8]) {
+        let matches = |words: &[&str]| found_in(query, words);
         let settings = AppSettings::get(cx);
-        // By name; installed or not looked up once each (PATH lookups).
-        let with_installed = |list: Vec<Plugin>| {
-            let mut list: Vec<(Plugin, bool)> = list.into_iter().filter(&keep).map(|p| {
-                let i = self.found.installed(&p);
-                (p, i)
-            }).collect();
-            list.sort_by_cached_key(|(p, _)| crate::ui::sort_key(&p.name()));
-            list
-        };
-        let (completion, format, lint) = (with_installed(plugins()), with_installed(formatters()), with_installed(linters()));
+        let lists = [(Category::Completion, self.listed(plugins(), query)), (Category::Format, self.listed(formatters(), query)), (Category::Lint, self.listed(linters(), query))];
+        let [completion, format, lint] = [0, 1, 2].map(|i| lists[i].1.len());
         let mut tools: Vec<&'static Tool> = TOOLS.iter().filter(|t| matches(&[t.name, t.about, t.meta, "outils"])).collect();
         tools.sort_by_cached_key(|t| crate::ui::sort_key(t.name));
         let mut packs: Vec<(&'static str, &'static str, &'static str)> = icons::PACKS.into_iter().filter(|(_, name, about)| matches(&[name, about, "icônes"])).collect();
         packs.sort_by_cached_key(|p| crate::ui::sort_key(p.1));
         let themes: Vec<&'static Palette> = themes::all().into_iter().filter(|t| matches(&[t.name, "thème", if t.dark { "sombre" } else { "clair" }])).collect();
-        let mine = |p: &&(Plugin, bool)| p.1;
-        let mine_count = completion.iter().filter(mine).count() + format.iter().filter(mine).count() + lint.iter().filter(mine).count() + tools.iter().filter(|t| settings.tool_added(t.id)).count() + themes.iter().filter(|t| t.name == settings.theme).count();
+        let mine_plugins: usize = lists.iter().map(|(_, list)| list.iter().filter(|p| p.1).count()).sum();
+        let mine_count = mine_plugins + tools.iter().filter(|t| settings.tool_added(t.id)).count() + themes.iter().filter(|t| t.name == settings.theme).count();
         let mine_count = mine_count + packs.iter().filter(|p| p.0 == settings.icon_pack).count();
-        let counts = [completion.len() + format.len() + lint.len() + tools.len() + themes.len() + packs.len(), tools.len(), completion.len(), format.len(), lint.len(), themes.len(), packs.len(), mine_count];
-
-        // As many columns of at least 290 px-at-14 as fit.
-        let rem = window.rem_size();
-        let (min, gap) = (r(290.).to_pixels(rem), r(16.).to_pixels(rem));
-        let cols = ((f32::from(self.width.get()) + f32::from(gap)) / f32::from(min + gap)).floor().clamp(1., 6.) as u16;
+        let counts = [completion + format + lint + tools.len() + themes.len() + packs.len(), tools.len(), completion, format, lint, themes.len(), packs.len(), mine_count];
 
         let mine_only = self.category == Category::Mine;
         let show = |c: Category| matches!(self.category, Category::All | Category::Mine) || self.category == c;
@@ -766,14 +761,8 @@ impl Render for PluginsView {
             let cards = tools.into_iter().filter(|t| !mine_only || settings.tool_added(t.id)).map(|t| self.tool_card(t, cx)).collect();
             sections.push((Category::Tools, cards));
         }
-        if show(Category::Completion) {
-            sections.push((Category::Completion, completion.into_iter().filter(|(_, i)| !mine_only || *i).map(|(p, i)| self.plugin_card(p, i, cx)).collect()));
-        }
-        if show(Category::Format) {
-            sections.push((Category::Format, format.into_iter().filter(|(_, i)| !mine_only || *i).map(|(p, i)| self.plugin_card(p, i, cx)).collect()));
-        }
-        if show(Category::Lint) {
-            sections.push((Category::Lint, lint.into_iter().filter(|(_, i)| !mine_only || *i).map(|(p, i)| self.plugin_card(p, i, cx)).collect()));
+        for (c, list) in lists.into_iter().filter(|(c, _)| show(*c)) {
+            sections.push((c, list.into_iter().filter(|(_, i)| !mine_only || *i).map(|(p, i)| self.plugin_card(p, i, cx)).collect()));
         }
         if show(Category::Themes) {
             let mut cards: Vec<Stateful<Div>> = themes.into_iter().filter(|t| !mine_only || t.name == settings.theme).map(|t| self.theme_card(t, cx)).collect();
@@ -787,6 +776,97 @@ impl Render for PluginsView {
             sections.push((Category::Icons, packs.into_iter().filter(|p| !mine_only || p.0 == pack).map(|p| self.pack_card(p, cx)).collect()));
         }
         sections.retain(|(_, cards)| !cards.is_empty());
+
+        (sections, counts)
+    }
+
+    /// One section: its title (folds it), and its grid of cards, sliding open or shut.
+    fn render_section(&self, c: Category, cards: Vec<Stateful<Div>>, cols: u16, gap: Pixels, rem: Pixels, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let n = cards.len();
+        let titled = matches!(self.category, Category::All | Category::Mine);
+        let folded = titled && self.folded.contains(&c);
+        let slide = self.sliding.filter(|s| s.0 == c && titled);
+        // The grid's height (cards are all one height): what the slide opens or shuts.
+        let rows = n.div_ceil(cols as usize) as f32;
+        let full = r(212.).to_pixels(rem) * rows + gap * (rows - 1.).max(0.);
+        let section_gap = r(14.).to_pixels(rem);
+        // Not shrunk to the visible height: the area scrolls instead.
+        v_flex()
+            .flex_shrink_0()
+            .gap(r(14.))
+            .when(titled, |d| {
+                // A click on the title folds or unfolds the section.
+                d.child(
+                    v_flex()
+                        .id(SharedString::from(format!("section-{}", c.label())))
+                        .gap(r(3.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let opening = this.folded.remove(&c);
+                            if !opening {
+                                this.folded.insert(c);
+                            }
+                            let n = this.sliding.map_or(0, |s| s.2 + 1);
+                            this.sliding = Some((c, opening, n));
+                            // Shut once slid: its cards are drawn until then.
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(SECTION_SLIDE).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.sliding.is_some_and(|s| s.2 == n) {
+                                        this.sliding = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap(r(10.))
+                                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).small().text_color(muted))
+                                .child(c.icon().size(r(17.)).text_color(muted))
+                                .child(div().text_size(r(16.)).font_weight(FontWeight::SEMIBOLD).child(c.label()))
+                                .child(div().text_size(r(13.)).text_color(muted).child(n.to_string()))
+                                .child(div().flex_1())
+                                .child(div().text_size(r(12.)).text_color(muted).child(if folded { "Afficher" } else { "Replier" })),
+                        )
+                        .when(!folded, |d| d.child(div().pl(r(51.)).text_size(r(13.)).text_color(muted).child(c.about()))),
+                )
+            })
+            .map(|d| {
+                let grid = div().grid().grid_cols(cols).gap(gap).children(cards);
+                match slide {
+                    // Its height from 0 to full (or back), the gap above it too: what is below slides along.
+                    Some((_, opening, n)) => d.child(div().overflow_hidden().child(grid).with_animation(
+                        (SharedString::from(format!("section-slide-{}", c.label())), n as usize),
+                        Animation::new(SECTION_SLIDE).with_easing(ease_out_quint()),
+                        move |el, t| {
+                            let t = if opening { t } else { 1. - t };
+                            el.h(full * t).mt(section_gap * (t - 1.)).opacity(t)
+                        },
+                    )),
+                    None if !folded => d.child(grid),
+                    None => d,
+                }
+            })
+    }
+}
+
+impl Render for PluginsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let jobs = self.workspace.upgrade().map_or(0, |w| w.read(cx).plugin_jobs.len());
+        if jobs != self.jobs {
+            self.jobs = jobs;
+            self.look_again(cx);
+        }
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let (sections, counts) = self.sections(&query, cx);
+        let rem = window.rem_size();
+        let (min, gap) = (r(290.).to_pixels(rem), r(16.).to_pixels(rem));
+        // As many columns of at least 290 px-at-14 as fit.
+        let cols = ((f32::from(self.width.get()) + f32::from(gap)) / f32::from(min + gap)).floor().clamp(1., 6.) as u16;
 
         let nav = self.render_nav(&counts, cx);
         let theme = cx.theme();
@@ -830,76 +910,7 @@ impl Render for PluginsView {
                             .h(px(1.)),
                         )
                         .child(v_flex().flex_shrink_0().gap(r(4.)).child(div().text_size(r(24.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(r(13.5)).text_color(muted).child(subtitle)))
-                        .children(sections.into_iter().map(|(c, cards)| {
-                            let n = cards.len();
-                            let titled = matches!(self.category, Category::All | Category::Mine);
-                            let folded = titled && self.folded.contains(&c);
-                            let slide = self.sliding.filter(|s| s.0 == c && titled);
-                            // The grid's height (cards are all one height): what the slide opens or shuts.
-                            let rows = n.div_ceil(cols as usize) as f32;
-                            let full = r(212.).to_pixels(rem) * rows + gap * (rows - 1.).max(0.);
-                            let section_gap = r(14.).to_pixels(rem);
-                            // Not shrunk to the visible height: the area scrolls instead.
-                            v_flex()
-                                .flex_shrink_0()
-                                .gap(r(14.))
-                                .when(titled, |d| {
-                                    // A click on the title folds or unfolds the section.
-                                    d.child(
-                                        v_flex()
-                                            .id(SharedString::from(format!("section-{}", c.label())))
-                                            .gap(r(3.))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let opening = this.folded.remove(&c);
-                                                if !opening {
-                                                    this.folded.insert(c);
-                                                }
-                                                let n = this.sliding.map_or(0, |s| s.2 + 1);
-                                                this.sliding = Some((c, opening, n));
-                                                // Shut once slid: its cards are drawn until then.
-                                                cx.spawn(async move |this, cx| {
-                                                    cx.background_executor().timer(SECTION_SLIDE).await;
-                                                    let _ = this.update(cx, |this, cx| {
-                                                        if this.sliding.is_some_and(|s| s.2 == n) {
-                                                            this.sliding = None;
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                })
-                                                .detach();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .gap(r(10.))
-                                                    .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).small().text_color(muted))
-                                                    .child(c.icon().size(r(17.)).text_color(muted))
-                                                    .child(div().text_size(r(16.)).font_weight(FontWeight::SEMIBOLD).child(c.label()))
-                                                    .child(div().text_size(r(13.)).text_color(muted).child(n.to_string()))
-                                                    .child(div().flex_1())
-                                                    .child(div().text_size(r(12.)).text_color(muted).child(if folded { "Afficher" } else { "Replier" })),
-                                            )
-                                            .when(!folded, |d| d.child(div().pl(r(51.)).text_size(r(13.)).text_color(muted).child(c.about()))),
-                                    )
-                                })
-                                .map(|d| {
-                                    let grid = div().grid().grid_cols(cols).gap(gap).children(cards);
-                                    match slide {
-                                        // Its height from 0 to full (or back), the gap above it too: what is below slides along.
-                                        Some((_, opening, n)) => d.child(div().overflow_hidden().child(grid).with_animation(
-                                            (SharedString::from(format!("section-slide-{}", c.label())), n as usize),
-                                            Animation::new(SECTION_SLIDE).with_easing(ease_out_quint()),
-                                            move |el, t| {
-                                                let t = if opening { t } else { 1. - t };
-                                                el.h(full * t).mt(section_gap * (t - 1.)).opacity(t)
-                                            },
-                                        )),
-                                        None if !folded => d.child(grid),
-                                        None => d,
-                                    }
-                                })
-                        }))
+                        .children(sections.into_iter().map(|(c, cards)| self.render_section(c, cards, cols, gap, rem, cx)))
                         .when(empty, |d| {
                             let (title, text) = if query.is_empty() { ("Rien ici pour l'instant", "Installez un plugin depuis les autres catégories.".to_string()) } else { ("Aucun résultat", format!("Rien ne correspond à « {query} ».")) };
                             d.child(div().pt(r(36.)).child(crate::ui::empty_state(if query.is_empty() { Category::Mine.icon() } else { Icon::new(IconName::Search) }, muted, title, &text, cx)))
