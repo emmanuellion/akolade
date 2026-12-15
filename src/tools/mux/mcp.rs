@@ -40,11 +40,8 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
 }
 
-fn call(c: &mut Coordinator, me: &str, name: &str, args: &Value, now: u64) -> Value {
-    let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-    let scope = if arg("scope") == "tout" { Scope::All } else { Scope::Project };
-    let Some(mine) = c.session(me).cloned() else { return text_result("Session inconnue d'Akolade.".into(), true) };
-    // The arguments the schema requires: missing (or misnamed), said so, nothing done.
+/// The arguments the schema requires: missing (or misnamed), said so.
+fn missing_args(name: &str, args: &Value) -> Option<Value> {
     let required: &[&str] = match name {
         "send_message" => &["to", "text"],
         "broadcast" => &["text"],
@@ -57,75 +54,102 @@ fn call(c: &mut Coordinator, me: &str, name: &str, args: &Value, now: u64) -> Va
         Value::Array(a) => a.is_empty(),
         _ => true,
     }).collect();
-    if !missing.is_empty() {
-        let given: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-        return text_result(format!("Paramètre manquant : {} (reçu : {}). Rien n'a été fait.", missing.join(", "), if given.is_empty() { "aucun".into() } else { given.join(", ") }), true);
+    if missing.is_empty() {
+        return None;
     }
-    let project_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let given: Vec<&str> = args.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    Some(text_result(format!("Paramètre manquant : {} (reçu : {}). Rien n'a été fait.", missing.join(", "), if given.is_empty() { "aucun".into() } else { given.join(", ") }), true))
+}
+
+fn call(c: &mut Coordinator, me: &str, name: &str, args: &Value, now: u64) -> Value {
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    let scope = if arg("scope") == "tout" { Scope::All } else { Scope::Project };
+    let Some(mine) = c.session(me).cloned() else { return text_result("Session inconnue d'Akolade.".into(), true) };
+    // Nothing done when one is missing.
+    if let Some(refusal) = missing_args(name, args) {
+        return refusal;
+    }
     match name {
-        "list_sessions" => {
-            let list: Vec<String> = c
-                .sessions
-                .iter()
-                .filter(|s| scope == Scope::All || s.project == mine.project)
-                .map(|s| {
-                    let me = if s.id == me { " (toi)" } else { "" };
-                    let branch = s.branch.as_ref().map(|b| format!(", branche {b}")).unwrap_or_default();
-                    let role = if s.role.is_empty() { String::new() } else { format!(" — {}", s.role) };
-                    format!("- {}{me} [{}] · projet {} · {}{branch}{role}", s.name, s.id, project_name(&s.project), s.mode.label())
-                })
-                .collect();
-            text_result(list.join("\n"), false)
-        }
+        "list_sessions" => list_sessions(c, me, &mine, scope),
         "send_message" => match c.send(me, &arg("to"), &arg("text"), now) {
             Ok(to) => text_result(format!("Message remis à {to}."), false),
             Err(e) => text_result(e, true),
         },
-        "broadcast" => {
-            let to = c.broadcast(me, scope, &arg("text"), now);
-            text_result(if to.is_empty() { "Personne d'autre pour l'instant.".into() } else { format!("Message remis à {}.", to.join(", ")) }, false)
-        }
-        "read_inbox" => {
-            let msgs = c.inbox(me);
-            let lines: Vec<String> = msgs.iter().map(|m| c.render(m)).collect();
-            text_result(if lines.is_empty() { "Aucun message non lu.".into() } else { lines.join("\n") }, false)
-        }
-        "claim_files" => {
-            let (taken, refused) = c.claim(me, &strings(&args["paths"]), &arg("intent"), now);
-            let mut out = vec![];
-            if !taken.is_empty() {
-                out.push(format!("Réservés : {}.", taken.join(", ")));
-                c.note(Some(&mine.project), format!("{} réserve {} ({})", mine.name, taken.join(", "), arg("intent")), now);
-            }
-            for (path, owner, intent) in &refused {
-                out.push(if owner.is_empty() { format!("{path} : {intent}.") } else { format!("{path} : déjà réservé par {owner} ({intent}).") });
-            }
-            text_result(out.join("\n"), !refused.is_empty() && taken.is_empty())
-        }
-        "release_files" => {
-            let n = c.release(me, &strings(&args["paths"]), now);
-            if n > 0 {
-                c.note(Some(&mine.project), format!("{} libère {}", mine.name, crate::ui::plural(n, "fichier")), now);
-            }
-            text_result(format!("{} libéré{}.", crate::ui::plural(n, "fichier"), if n > 1 { "s" } else { "" }), false)
-        }
-        "list_claims" => {
-            let leases = c.leases(&mine.project, now);
-            let lines: Vec<String> = leases
-                .iter()
-                .map(|l| {
-                    let who = c.session(&l.owner).map_or(l.owner.clone(), |s| s.name.clone());
-                    format!("- {} : {who} ({}), encore {} min", l.path, l.intent, l.until.saturating_sub(now) / 60)
-                })
-                .collect();
-            text_result(if lines.is_empty() { "Aucun fichier réservé dans le projet.".into() } else { lines.join("\n") }, false)
-        }
-        "request_merge" => match c.request_merge(me, &arg("summary"), now) {
-            Ok(1) => text_result("Ta branche est la prochaine à fusionner : Akolade lance le build et les tests, et t'écrit le résultat.".into(), false),
-            Ok(n) => text_result(format!("Ta branche est en file d'intégration, position {n}. Akolade t'écrira le résultat."), false),
-            Err(e) => text_result(e, true),
-        },
+        "broadcast" => broadcast(c, me, scope, &arg("text"), now),
+        "read_inbox" => read_inbox(c, me),
+        "claim_files" => claim_files(c, me, &mine, &strings(&args["paths"]), &arg("intent"), now),
+        "release_files" => release_files(c, me, &mine, &strings(&args["paths"]), now),
+        "list_claims" => list_claims(c, &mine, now),
+        "request_merge" => request_merge(c, me, &arg("summary"), now),
         _ => text_result(format!("Outil inconnu : {name}"), true),
+    }
+}
+
+fn list_sessions(c: &Coordinator, me: &str, mine: &coord::SessionInfo, scope: Scope) -> Value {
+    let project_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let list: Vec<String> = c
+        .sessions
+        .iter()
+        .filter(|s| scope == Scope::All || s.project == mine.project)
+        .map(|s| {
+            let me = if s.id == me { " (toi)" } else { "" };
+            let branch = s.branch.as_ref().map(|b| format!(", branche {b}")).unwrap_or_default();
+            let role = if s.role.is_empty() { String::new() } else { format!(" — {}", s.role) };
+            format!("- {}{me} [{}] · projet {} · {}{branch}{role}", s.name, s.id, project_name(&s.project), s.mode.label())
+        })
+        .collect();
+    text_result(list.join("\n"), false)
+}
+
+fn broadcast(c: &mut Coordinator, me: &str, scope: Scope, text: &str, now: u64) -> Value {
+    let to = c.broadcast(me, scope, text, now);
+    text_result(if to.is_empty() { "Personne d'autre pour l'instant.".into() } else { format!("Message remis à {}.", to.join(", ")) }, false)
+}
+
+fn read_inbox(c: &mut Coordinator, me: &str) -> Value {
+    let msgs = c.inbox(me);
+    let lines: Vec<String> = msgs.iter().map(|m| c.render(m)).collect();
+    text_result(if lines.is_empty() { "Aucun message non lu.".into() } else { lines.join("\n") }, false)
+}
+
+fn claim_files(c: &mut Coordinator, me: &str, mine: &coord::SessionInfo, paths: &[String], intent: &str, now: u64) -> Value {
+    let (taken, refused) = c.claim(me, paths, intent, now);
+    let mut out = vec![];
+    if !taken.is_empty() {
+        out.push(format!("Réservés : {}.", taken.join(", ")));
+        c.note(Some(&mine.project), format!("{} réserve {} ({intent})", mine.name, taken.join(", ")), now);
+    }
+    for (path, owner, intent) in &refused {
+        out.push(if owner.is_empty() { format!("{path} : {intent}.") } else { format!("{path} : déjà réservé par {owner} ({intent}).") });
+    }
+    text_result(out.join("\n"), !refused.is_empty() && taken.is_empty())
+}
+
+fn release_files(c: &mut Coordinator, me: &str, mine: &coord::SessionInfo, paths: &[String], now: u64) -> Value {
+    let n = c.release(me, paths, now);
+    if n > 0 {
+        c.note(Some(&mine.project), format!("{} libère {}", mine.name, crate::ui::plural(n, "fichier")), now);
+    }
+    text_result(format!("{} libéré{}.", crate::ui::plural(n, "fichier"), if n > 1 { "s" } else { "" }), false)
+}
+
+fn list_claims(c: &mut Coordinator, mine: &coord::SessionInfo, now: u64) -> Value {
+    let leases = c.leases(&mine.project, now);
+    let lines: Vec<String> = leases
+        .iter()
+        .map(|l| {
+            let who = c.session(&l.owner).map_or(l.owner.clone(), |s| s.name.clone());
+            format!("- {} : {who} ({}), encore {} min", l.path, l.intent, l.until.saturating_sub(now) / 60)
+        })
+        .collect();
+    text_result(if lines.is_empty() { "Aucun fichier réservé dans le projet.".into() } else { lines.join("\n") }, false)
+}
+
+fn request_merge(c: &mut Coordinator, me: &str, summary: &str, now: u64) -> Value {
+    match c.request_merge(me, summary, now) {
+        Ok(1) => text_result("Ta branche est la prochaine à fusionner : Akolade lance le build et les tests, et t'écrit le résultat.".into(), false),
+        Ok(n) => text_result(format!("Ta branche est en file d'intégration, position {n}. Akolade t'écrira le résultat."), false),
+        Err(e) => text_result(e, true),
     }
 }
 
