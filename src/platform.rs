@@ -154,9 +154,10 @@ fn expand_vars(s: &str) -> String {
 /// Discards a program's input file (sqlite3's -init).
 pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-/// `program` in `dir`: on Windows also `program.exe`, `.cmd` (npm's), `.bat`.
+/// `program` in `dir`: on Windows `program.exe`, `.cmd` (npm's), `.bat`, before the bare
+/// name, which npm also writes there as a shell script Windows cannot start.
 pub fn executable_in(dir: &Path, program: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
     exts.iter().map(|e| dir.join(format!("{program}{e}"))).find(|p| p.is_file())
 }
 
@@ -203,7 +204,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let name = if cfg!(windows) { "outil.cmd" } else { "outil" };
         std::fs::write(dir.join(name), "").unwrap();
+        // npm's shell script beside its .cmd: Windows cannot start it.
+        std::fs::write(dir.join("outil"), "#!/bin/sh").unwrap();
         assert_eq!(executable_in(&dir, "outil"), Some(dir.join(name)));
+        assert_eq!(executable_in(&dir, name), Some(dir.join(name)), "a name with its extension");
         assert_eq!(executable_in(&dir, "absent"), None);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(home().is_absolute());
