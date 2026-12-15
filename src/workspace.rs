@@ -294,6 +294,15 @@ enum Discard {
 /// Losing work takes the same action twice in a row: the first call arms
 /// `target` and returns false (warn), a second call on the same target returns
 /// true (go ahead). Another target, an edit or a tab switch disarms.
+/// The split's tab once tab `ix` closed: gone with it, one place earlier after it.
+fn split_after_close(split: Option<usize>, ix: usize) -> Option<usize> {
+    match split {
+        Some(s) if s == ix => None,
+        Some(s) if s > ix => Some(s - 1),
+        s => s,
+    }
+}
+
 fn confirm(armed: &mut Option<Discard>, target: Discard) -> bool {
     if *armed == Some(target) {
         *armed = None;
@@ -2165,15 +2174,8 @@ impl Workspace {
     }
 
     fn close_buffer(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(b) = self.buffers.get(ix) else { return };
-        // Closing Claude's tab stops it (and what it runs): asked like an unsaved file.
-        let working = matches!(&b.view, View::Tool { id: "claude", view } if view.clone().downcast::<crate::tools::claude::ClaudeView>().is_ok_and(|c| c.read(cx).is_busy(cx)));
-        if (b.dirty || working) && !confirm(&mut self.discard, Discard::Tab(b.id())) {
-            let armed = self.discard;
-            self.activate(ix, window, cx); // shows the tab, but must stay armed
-            self.discard = armed;
-            let why = if working { "Claude travaille : fermer l'onglet l'arrête. Fermez à nouveau pour l'arrêter." } else { "Fichier non enregistré : ⌘S pour enregistrer, fermez à nouveau pour abandonner." };
-            return window.push_notification(why, cx);
+        if ix >= self.buffers.len() || self.keeps_open(ix, window, cx) {
+            return;
         }
         // Its place in the tab bar; a shrinking tab is a child
         // too: the ones after it are one further.
@@ -2182,37 +2184,10 @@ impl Workspace {
         // No animations: no shrinking ghost, the tabs move at once.
         let width = child.and_then(|child| self.tab_widths.borrow().get(child).copied()).filter(|_| AppSettings::get(cx).animations);
         let closed = self.buffers.remove(ix);
-        if let Some(editor) = closed.editor() {
-            self._lsp_sync.remove(&editor.entity_id());
-        }
-        // The servers drop their copy: a later rename then reads the file from the disk.
-        if let Some(path) = closed.path.as_ref().filter(|p| !self.buffers.iter().any(|b| b.path.as_ref() == Some(*p))) {
-            self.servers.close(path);
-            // Changes dropped: the linters' problems were about them, the disk says otherwise.
-            if closed.dirty
-                && let Ok(text) = fs::read_to_string(path)
-            {
-                self.lint(path.clone(), closed.lang, text, false, cx);
-            }
-        }
-        self.split = match self.split {
-            Some(s) if s == ix => None,
-            Some(s) if s > ix => Some(s - 1),
-            s => s,
-        };
+        self.forget(&closed, cx);
+        self.split = split_after_close(self.split, ix);
         if let Some(width) = width {
-            self.closes += 1;
-            self.closing = Some(ClosingTab { at: slot.unwrap_or(0), width, title: closed.title.clone(), id: self.closes });
-            let id = self.closes;
-            self._closing = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TAB_CLOSE).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.closing.as_ref().is_some_and(|c| c.id == id) {
-                        this.closing = None;
-                        cx.notify();
-                    }
-                });
-            }));
+            self.shrink_closed_tab(slot.unwrap_or(0), width, closed.title.clone(), cx);
         }
         if let Some(path) = closed.path {
             self.closed.push(path);
@@ -2236,6 +2211,56 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    /// A tab with unsaved changes, or Claude's while it works, closes on a second
+    /// try only: true (and said so) on the first.
+    fn keeps_open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let b = &self.buffers[ix];
+        // Closing Claude's tab stops it (and what it runs): asked like an unsaved file.
+        let working = matches!(&b.view, View::Tool { id: "claude", view } if view.clone().downcast::<crate::tools::claude::ClaudeView>().is_ok_and(|c| c.read(cx).is_busy(cx)));
+        if !(b.dirty || working) || confirm(&mut self.discard, Discard::Tab(b.id())) {
+            return false;
+        }
+        let armed = self.discard;
+        self.activate(ix, window, cx); // shows the tab, but must stay armed
+        self.discard = armed;
+        let why = if working { "Claude travaille : fermer l'onglet l'arrête. Fermez à nouveau pour l'arrêter." } else { "Fichier non enregistré : ⌘S pour enregistrer, fermez à nouveau pour abandonner." };
+        window.push_notification(why, cx);
+        true
+    }
+
+    /// What followed a closed tab: its editor's sync, and the servers' copy of its file.
+    fn forget(&mut self, closed: &Buffer, cx: &mut Context<Self>) {
+        if let Some(editor) = closed.editor() {
+            self._lsp_sync.remove(&editor.entity_id());
+        }
+        // The servers drop their copy: a later rename then reads the file from the disk.
+        if let Some(path) = closed.path.as_ref().filter(|p| !self.buffers.iter().any(|b| b.path.as_ref() == Some(*p))) {
+            self.servers.close(path);
+            // Changes dropped: the linters' problems were about them, the disk says otherwise.
+            if closed.dirty
+                && let Ok(text) = fs::read_to_string(path)
+            {
+                self.lint(path.clone(), closed.lang, text, false, cx);
+            }
+        }
+    }
+
+    /// The closed tab's ghost, shrinking at its place for `TAB_CLOSE`.
+    fn shrink_closed_tab(&mut self, at: usize, width: Pixels, title: String, cx: &mut Context<Self>) {
+        self.closes += 1;
+        self.closing = Some(ClosingTab { at, width, title, id: self.closes });
+        let id = self.closes;
+        self._closing = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TAB_CLOSE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.closing.as_ref().is_some_and(|c| c.id == id) {
+                    this.closing = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// The shown terminal, a first one opened if needed.
@@ -3681,6 +3706,14 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_split_follows_a_closed_tab() {
+        assert_eq!(split_after_close(Some(2), 2), None, "closed with it");
+        assert_eq!(split_after_close(Some(3), 1), Some(2), "one place earlier");
+        assert_eq!(split_after_close(Some(1), 3), Some(1));
+        assert_eq!(split_after_close(None, 0), None);
+    }
 
     #[test]
     fn the_word_at_a_server_position_counts_utf16() {
