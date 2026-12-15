@@ -254,7 +254,7 @@ fn parse_hex(s: &str) -> Option<u32> {
         6 | 8 => u32::from_str_radix(&h[..6], 16).ok(),
         3 | 4 => {
             let d: Vec<u32> = h[..3].chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
-            Some((d[0] * 17) << 16 | (d[1] * 17) << 8 | d[2] * 17)
+            Some((d[0] * 17) << 16 | (d[1] * 17) << 8 | (d[2] * 17))
         }
         _ => None,
     }

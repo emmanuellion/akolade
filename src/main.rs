@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // serde_json::json! of a whole theme (themes.rs) nests deeper than the default.
 #![recursion_limit = "256"]
+// GPUI's callbacks and views carry long types, and `window` and `cx` on top of their own arguments.
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
 mod completion;
 mod explorer;

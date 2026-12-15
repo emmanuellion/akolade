@@ -49,7 +49,7 @@ fn rasterize(path: &str) -> Arc<RenderImage> {
 pub fn pixmap_frame(pixmap: tiny_skia::Pixmap) -> Frame {
     let (w, h) = (pixmap.width(), pixmap.height());
     let mut bgra = pixmap.take();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         if px[3] > 0 {
             let a = px[3] as f32 / 255.0;

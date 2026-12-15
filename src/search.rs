@@ -154,7 +154,8 @@ pub fn hit_at(line: &str, line_no: u32, start: u32, end: u32) -> Hit {
     let (s, e) = (byte(start), byte(end).max(byte(start)));
     let indent = (line.len() - line.trim_start().len()).min(s);
     let text = line[indent..].trim_end();
-    Hit { line: line_no, column: line[..s].chars().count() as u32, text: text.to_string(), ranges: vec![s - indent..(e - indent).min(text.len())], tag: None }
+    let range = s - indent..(e - indent).min(text.len());
+    Hit { line: line_no, column: line[..s].chars().count() as u32, text: text.to_string(), ranges: vec![range], tag: None }
 }
 
 /// Replaces every match of `needle` (as the search finds it) in `text`; the count too.

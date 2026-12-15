@@ -183,7 +183,7 @@ fn compute(root: &Path, options: &ScanOptions) -> Report {
     let mut lines = Lines::default();
     stats.iter().for_each(|f| lines.add(f.lines));
     let languages = by_language(&stats);
-    stats.sort_by(|a, b| b.lines.total().cmp(&a.lines.total()));
+    stats.sort_by_key(|f| std::cmp::Reverse(f.lines.total()));
     let biggest = stats.into_iter().take(TOP).map(|f| (f.rel, f.lines.total())).collect();
     Report { files, bytes, lines, languages, biggest, skipped, generated, truncated, git: git_stats(root) }
 }
@@ -193,7 +193,7 @@ fn num(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('\u{202f}');
         }
         out.push(c);

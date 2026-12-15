@@ -101,7 +101,7 @@ pub fn decode(path: &Path) -> Result<Decoded> {
                 let (w, h) = ((width as f64 * ratio) as u32, (height as f64 * ratio) as u32);
                 buf = imageops::thumbnail(&buf, w.max(1), h.max(1));
             }
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.swap(0, 2); // gpui wants BGRA
             }
             Frame::from_parts(buf, left, top, delay)

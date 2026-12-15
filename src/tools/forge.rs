@@ -218,10 +218,10 @@ pub fn ago_fr(iso: &str, now: DateTime<Utc>) -> String {
     let s = (now - t.with_timezone(&Utc)).num_seconds().max(0);
     let (n, unit) = match s {
         ..60 => return "à l'instant".into(),
-        ..3_600 => (s / 60, "minute"),
-        ..86_400 => (s / 3_600, "hour"),
-        ..2_592_000 => (s / 86_400, "day"),
-        ..31_536_000 => (s / 2_592_000, "month"),
+        60..3_600 => (s / 60, "minute"),
+        3_600..86_400 => (s / 3_600, "hour"),
+        86_400..2_592_000 => (s / 86_400, "day"),
+        2_592_000..31_536_000 => (s / 2_592_000, "month"),
         _ => (s / 31_536_000, "year"),
     };
     relative_fr(&format!("{n} {unit} ago"))

@@ -431,7 +431,7 @@ pub fn list_past(root: &Path) -> Vec<Past> {
             Some((meta.modified().ok()?, meta.len(), p))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     // shortcut: the 50 latest only; older ones stay reachable with `claude --resume` in the terminal.
     files
         .into_iter()
@@ -1476,11 +1476,10 @@ impl ClaudeSession {
     fn on_drawn(&mut self, request: &str, tree: Value) {
         if request.starts_with("ui-band-") {
             self.band = Some(tree);
-        } else if let Some(pane) = request.strip_prefix("ui-pane-").and_then(|r| r.rsplit_once('-')).map(|(id, _)| id.to_string()) {
-            if let Some(p) = self.panes.iter_mut().find(|p| p.0 == pane) {
+        } else if let Some(pane) = request.strip_prefix("ui-pane-").and_then(|r| r.rsplit_once('-')).map(|(id, _)| id.to_string())
+            && let Some(p) = self.panes.iter_mut().find(|p| p.0 == pane) {
                 p.2 = Some(tree);
             }
-        }
     }
 
     fn on_commands(&mut self, c: Vec<(String, String, String)>) {
@@ -1689,16 +1688,13 @@ impl ClaudeSession {
         }
         self.relayout = true;
         for item in &mut self.items {
-            match item {
-                Item::Tool { result, ask, .. } => {
-                    if let Some((_, a @ None)) = ask {
-                        *a = Some(false);
-                    }
-                    if result.is_none() {
-                        *result = Some(("Interrompu.".into(), true));
-                    }
+            if let Item::Tool { result, ask, .. } = item {
+                if let Some((_, a @ None)) = ask {
+                    *a = Some(false);
                 }
-                _ => {}
+                if result.is_none() {
+                    *result = Some(("Interrompu.".into(), true));
+                }
             }
         }
     }
@@ -2819,7 +2815,7 @@ impl ClaudeSession {
         let row = |name: &'static str, d: &Day| {
             h_flex().text_size(r(12.5)).child(div().flex_1().child(name)).child(div().text_color(muted).child(format!("{} · {}", tokens(d.usage.tokens()), usd(d.usage.cost))))
         };
-        let days: Vec<(String, f64)> = (0..14).rev().map(|ago| day(ago)).map(|d| (d.clone(), self.history.days.get(&d).map_or(0., |d| d.usage.cost))).collect();
+        let days: Vec<(String, f64)> = (0..14).rev().map(day).map(|d| (d.clone(), self.history.days.get(&d).map_or(0., |d| d.usage.cost))).collect();
         let top = days.iter().map(|d| d.1).fold(0., f64::max);
         let orange: Hsla = rgb(ORANGE).into();
         panel
@@ -2837,7 +2833,7 @@ impl ClaudeSession {
                         .h(relative(part.max(0.04)))
                         .rounded_t(r(3.))
                         .bg(if cost > 0. { orange } else { fg.opacity(0.08) })
-                        .tooltip(move |window, cx| Tooltip::new(format!("{} : {}", &d[5..].replace('-', "/"), usd(cost))).build(window, cx))
+                        .tooltip(move |window, cx| Tooltip::new(format!("{} : {}", d[5..].replace('-', "/"), usd(cost))).build(window, cx))
                 }))
             )
             .child(h_flex().text_size(r(11.)).text_color(muted).child(div().flex_1().child("il y a 14 jours")).child("aujourd'hui"))
