@@ -57,7 +57,7 @@ impl Eco {
             (Eco::Cargo, Kind::Dev) => format!("cargo add --dev {n}@{latest}"),
             (Eco::Cargo, Kind::Build) => format!("cargo add --build {n}@{latest}"),
             (Eco::Cargo, _) => format!("cargo add {n}@{latest}"),
-            (Eco::Python, _) => format!(".venv/bin/pip install -U '{n}=={latest}'"),
+            (Eco::Python, _) => format!("{} install -U '{n}=={latest}'", if cfg!(windows) { r".venv\Scripts\pip" } else { ".venv/bin/pip" }),
             (Eco::Go, _) => format!("go get {n}@{latest}"),
         }
     }
@@ -722,6 +722,11 @@ fn run(dir: &Path, program: &Path, args: &[&str], envs: &[(&str, PathBuf)]) -> R
     Err(stderr.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| format!("{name} a échoué ({}).", out.status), str::to_string))
 }
 
+/// A program of a venv: in `bin/` on macOS and Linux, in `Scripts\` on Windows.
+fn venv_program(venv: &Path, name: &str, windows: bool) -> Option<PathBuf> {
+    crate::platform::executable_in(&venv.join(if windows { "Scripts" } else { "bin" }), name)
+}
+
 fn updates(eco: Eco, dir: &Path) -> Result<HashMap<String, String>, Note> {
     let venv = dir.join(".venv");
     let found = match eco {
@@ -730,7 +735,7 @@ fn updates(eco: Eco, dir: &Path) -> Result<HashMap<String, String>, Note> {
             program("cargo-outdated", "Installez cargo-outdated pour voir les mises à jour Rust : cargo install cargo-outdated")?;
             run(dir, &program("cargo", "cargo est introuvable : installez Rust (rustup.rs).")?, &["outdated", "-R", "--format", "json"], &[]).and_then(|o| parse_cargo_outdated(&o))
         }
-        Eco::Python if venv.join("bin/pip").is_file() => run(dir, &venv.join("bin/pip"), &["list", "--outdated", "--format=json", "--disable-pip-version-check"], &[]).and_then(|o| parse_pip_outdated(&o)),
+        Eco::Python if let Some(pip) = venv_program(&venv, "pip", cfg!(windows)) => run(dir, &pip, &["list", "--outdated", "--format=json", "--disable-pip-version-check"], &[]).and_then(|o| parse_pip_outdated(&o)),
         // uv's environments have no pip.
         Eco::Python if venv.is_dir() && let Some(uv) = crate::lsp::find_program("uv") => {
             run(dir, &uv, &["pip", "list", "--outdated", "--format", "json"], &[("VIRTUAL_ENV", venv)]).and_then(|o| parse_pip_outdated(&o))
@@ -750,10 +755,10 @@ fn audit(eco: Eco, dir: &Path) -> Result<Vec<Vuln>, Note> {
         }
         Eco::Python => {
             let pip_audit = program("pip-audit", "Installez pip-audit pour l'audit Python : pipx install pip-audit")?;
-            let (venv, python) = (dir.join(".venv"), dir.join(".venv/bin/python"));
-            if !python.is_file() {
+            let venv = dir.join(".venv");
+            let Some(python) = venv_program(&venv, "python", cfg!(windows)) else {
                 return Err(Note::Hint("Aucun environnement .venv dans ce dossier : pip-audit vérifie les paquets qui y sont installés.".into()));
-            }
+            };
             // Both: newer pip-audit reads VIRTUAL_ENV, older ones pip-api's variable.
             run(dir, &pip_audit, &["-f", "json", "--progress-spinner", "off"], &[("VIRTUAL_ENV", venv), ("PIPAPI_PYTHON_LOCATION", python)]).and_then(|o| parse_pip_audit(&o))
         }
@@ -1162,6 +1167,19 @@ impl Render for DepsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_venv_on_windows_layout() {
+        let venv = std::env::temp_dir().join(format!("akolade-venv-{}", std::process::id()));
+        for (dir, windows) in [("Scripts", true), ("bin", false)] {
+            fs::create_dir_all(venv.join(dir)).unwrap();
+            fs::write(venv.join(dir).join("pip"), "").unwrap();
+            assert_eq!(venv_program(&venv, "pip", windows), Some(venv.join(dir).join("pip")), "{dir}");
+            fs::remove_dir_all(venv.join(dir)).unwrap();
+            assert_eq!(venv_program(&venv, "pip", windows), None);
+        }
+        let _ = fs::remove_dir_all(&venv);
+    }
 
     #[test]
     fn versions_compare_by_semver_step() {
