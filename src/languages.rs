@@ -232,7 +232,7 @@ pub static LANGUAGES: &[Language] = &[
         globals: &["nil true false self puts print require_relative attr_reader attr_writer lambda proc new"],
         members: &["each map select reject first last length size empty? include? push join split strip to_s to_i to_sym each_with_index inject keys values"],
         declarers: &[("def", Decl::Function), ("class", Decl::Class), ("module", Decl::Module)],
-        run: Some("ruby {file}"), color: 0xcc342d, icon: "icons/files/ruby.svg", server: Some(Server { program: "ruby-lsp", args: &[], language_id: "ruby", install: None, init: None }), ..HASH_COMMENTS
+        run: Some("ruby {file}"), color: 0xcc342d, icon: "icons/files/ruby.svg", server: Some(Server { program: "ruby-lsp", args: &[], language_id: "ruby", install: Some("gem install ruby-lsp"), init: None }), ..HASH_COMMENTS
     },
     Language {
         name: "Swift", highlight: "swift", extensions: &["swift"],

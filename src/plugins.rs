@@ -138,6 +138,7 @@ impl Plugin {
             Some(i) if i.starts_with("winget ") => "winget",
             Some(i) if i.starts_with("go ") => "Go",
             Some(i) if i.starts_with("rustup ") => "rustup",
+            Some(i) if i.starts_with("gem ") => "RubyGems",
             Some(i) if i.starts_with("xcode-select") => "Outils Xcode",
             Some(i) if i.starts_with("dotnet ") => ".NET",
             // A toolchain's own ("fourni avec Rust"); Homebrew's when Homebrew is not there (Windows).
@@ -905,6 +906,11 @@ mod tests {
         assert_eq!(find("JSON").engine(), "vscode-langservers-extracted");
         assert_eq!(find("C").engine(), "clangd");
         assert_eq!(find("Rust").source(), if cfg!(windows) { "rustup" } else { "Homebrew" });
+    }
+
+    #[test]
+    fn ruby_lsp_installs_with_gem() {
+        assert_eq!((find("Ruby").install, find("Ruby").source()), (Some("gem install ruby-lsp"), "RubyGems"));
     }
 
     #[test]
