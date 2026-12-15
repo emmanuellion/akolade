@@ -27,7 +27,7 @@ use serde::Deserialize;
 use crate::{
     git::{git, relative_fr},
     lsp::find_program,
-    tools::{header, in_terminal, tool},
+    tools::{header, in_terminal, os, tool},
     ui,
     workspace::{Workspace, button, r},
 };
@@ -43,6 +43,13 @@ impl Host {
         match self {
             Host::GitHub => "gh",
             Host::GitLab => "glab",
+        }
+    }
+
+    fn install(self) -> &'static str {
+        match self {
+            Host::GitHub => os("brew install gh", "winget install --id GitHub.cli"),
+            Host::GitLab => os("brew install glab", "winget install --id GLab.GLab"),
         }
     }
 
@@ -365,8 +372,8 @@ fn load(root: &Path, filter: Filter) -> Result<(Host, PathBuf, Vec<Pr>), Problem
     let cli = host.cli();
     let program = find_program(cli).ok_or_else(|| Problem::Fix {
         title: format!("{cli} n'est pas installé"),
-        hint: format!("Installez {cli} : brew install {cli}"),
-        command: format!("brew install {cli}"),
+        hint: format!("Installez {cli} : {}", host.install()),
+        command: host.install().into(),
         action: "Installer dans le terminal",
     })?;
     let mut args = match host {
@@ -930,6 +937,17 @@ impl Render for ForgeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_tool_asks_for_homebrew_on_windows() {
+        let needs = crate::tools::TOOLS.iter().filter_map(|t| t.needs.map(|(_, how)| how));
+        for how in needs.chain([Host::GitHub, Host::GitLab].map(Host::install)) {
+            if cfg!(windows) {
+                assert!(!how.contains("brew ") && !how.contains("xcode-select"), "{how}");
+            }
+        }
+        assert_eq!(Host::GitHub.install(), if cfg!(windows) { "winget install --id GitHub.cli" } else { "brew install gh" });
+    }
 
     #[test]
     fn remotes_tell_the_host() {

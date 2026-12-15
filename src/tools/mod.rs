@@ -44,7 +44,7 @@ pub static TOOLS: &[Tool] = &[
         name: "Git",
         meta: "⌘⇧G · branches, commits, push",
         about: "Le dépôt dans un onglet dédié : modifications, diff, commits, branches, push et pull. Les fichiers modifiés se colorent dans l'explorateur.",
-        needs: Some(("git", "xcode-select --install")),
+        needs: Some(("git", os("xcode-select --install", "winget install --id Git.Git"))),
         icon: || Icon::empty().path("icons/git-branch.svg"),
         accent: |t| t.red,
         build: |ws, root, window, cx| cx.new(|cx| GitView::new(ws, root, window, cx)).into(),
@@ -75,7 +75,7 @@ pub static TOOLS: &[Tool] = &[
         name: "Client HTTP",
         meta: "GET, POST, PUT, PATCH, DELETE",
         about: "Testez une API sans quitter l'éditeur : méthode, en-têtes, corps, puis la réponse avec son code, sa durée et le JSON mis en forme.",
-        needs: Some(("curl", "fourni avec macOS")),
+        needs: Some(("curl", os("fourni avec macOS", "fourni avec Windows"))),
         icon: || Icon::new(IconName::Globe),
         accent: |t| t.blue,
         build: |ws, root, window, cx| cx.new(|cx| http::HttpView::new(ws, root, window, cx)).into(),
@@ -135,7 +135,7 @@ pub static TOOLS: &[Tool] = &[
         name: "Base de données",
         meta: "SQLite : tables et requêtes",
         about: "Les bases SQLite du projet : leurs tables, leurs lignes, et un éditeur de requêtes. Lecture seule, sauf si vous confirmez une modification.",
-        needs: Some(("sqlite3", "fourni avec macOS")),
+        needs: Some(("sqlite3", os("fourni avec macOS", "winget install --id SQLite.SQLite"))),
         icon: || Icon::empty().path("icons/database.svg"),
         accent: |t| t.cyan,
         build: |ws, root, window, cx| cx.new(|cx| database::DatabaseView::new(ws, root, window, cx)).into(),
@@ -165,7 +165,7 @@ pub static TOOLS: &[Tool] = &[
         name: "Kubernetes",
         meta: "pods, déploiements, services",
         about: "Votre cluster d'un coup d'œil : pods, déploiements et services par namespace. Logs, shell, redémarrage, mise à l'échelle et redirection de port.",
-        needs: Some(("kubectl", "brew install kubectl")),
+        needs: Some(("kubectl", os("brew install kubectl", "winget install --id Kubernetes.kubectl"))),
         icon: || Icon::empty().path("icons/ship-wheel.svg"),
         accent: |t| t.blue,
         build: |ws, _, window, cx| cx.new(|cx| kubernetes::KubernetesView::new(ws, window, cx)).into(),
@@ -175,7 +175,7 @@ pub static TOOLS: &[Tool] = &[
         name: "Comparateur",
         meta: "deux textes ou deux fichiers",
         about: "Collez deux textes ou choisissez deux fichiers du projet : leurs différences ligne par ligne, en une colonne ou côte à côte, espaces ignorés si besoin.",
-        needs: Some(("git", "xcode-select --install")),
+        needs: Some(("git", os("xcode-select --install", "winget install --id Git.Git"))),
         icon: || Icon::empty().path("icons/diff.svg"),
         accent: |t| t.cyan,
         build: |ws, root, window, cx| cx.new(|cx| compare::CompareView::new(ws, root, window, cx)).into(),
@@ -201,6 +201,11 @@ pub static TOOLS: &[Tool] = &[
         build: |ws, root, _, cx| cx.new(|_| stats::StatsView::new(ws, root)).into(),
     },
 ];
+/// How to get a program: Homebrew and Xcode are macOS's, winget is Windows's.
+pub const fn os(mac: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(windows) { windows } else { mac }
+}
+
 pub fn find(id: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.id == id)
 }
