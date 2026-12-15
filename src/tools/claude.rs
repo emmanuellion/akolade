@@ -1409,198 +1409,234 @@ impl ClaudeSession {
         // A multiplexer panel draws streamed text in batches (see `throttle`), without the letter-by-letter reveal.
         let streamed = !self.opts.chrome && matches!(e, Event::Text(_) | Event::TextStart);
         match e {
-            Event::Init { session, model, subscription } => {
-                if self.session.is_none() {
-                    self.history.record(&day(0), &Usage::default(), 0, 1);
-                }
-                (self.session, self.model_name, self.subscription) = (Some(session), model, subscription);
-            }
-            Event::TextStart => {
-                (self.busy, self.thinking) = (true, false);
-                self.items.push(Item::Text(String::new()));
+            Event::Init { session, model, subscription } => self.on_init(session, model, subscription),
+            Event::TextStart => self.on_text_start(),
+            Event::Text(t) => self.on_text(t, cx),
+            // Claude at work, also on a turn a mod started (its band's "Review").
+            Event::Thinking => (self.busy, self.thinking) = (true, true),
+            Event::Context(n) => (self.stats.context, self.busy) = (n, true),
+            Event::Taken(uuid) => self.on_taken(&uuid),
+            Event::Drawn { request, tree } => self.on_drawn(&request, tree),
+            Event::Redraw => self.redraw_mods(),
+            Event::Commands(c) => self.on_commands(c),
+            Event::Panes(panes) => self.on_panes(panes),
+            Event::Toast(plugin, text, ms) => self.on_toast(plugin, text, ms, cx),
+            Event::Status(plugin, text) => self.on_status(plugin, text),
+            Event::ToolUse { id, name, input } => self.on_tool_use(id, name, input),
+            Event::ToolResult { id, text, error } => self.on_tool_result(&id, text, error, window, cx),
+            Event::Ask { request, tool_id, tool, input, rules } => self.on_ask(request, tool_id, tool, input, rules, cx),
+            Event::Unsupported { request } => self.on_unsupported(&request),
+            Event::Result { error, text, secs, models } => self.on_result(error, text, secs, models, cx),
+            Event::Limits(l) => self.limits = l,
+            Event::Stderr(line) => self.on_stderr(line),
+            Event::Exit => self.on_exit(),
+        }
+        if streamed { self.throttle(cx) } else { cx.notify() }
+    }
+
+    fn on_init(&mut self, session: String, model: String, subscription: bool) {
+        if self.session.is_none() {
+            self.history.record(&day(0), &Usage::default(), 0, 1);
+        }
+        (self.session, self.model_name, self.subscription) = (Some(session), model, subscription);
+    }
+
+    fn on_text_start(&mut self) {
+        (self.busy, self.thinking) = (true, false);
+        self.items.push(Item::Text(String::new()));
+        if self.opts.chrome {
+            self.reveal = Some((self.items.len() - 1, 0));
+        }
+    }
+
+    fn on_text(&mut self, t: String, cx: &mut Context<Self>) {
+        self.thinking = false;
+        match self.items.last_mut() {
+            Some(Item::Text(s)) => s.push_str(&t),
+            _ => {
+                self.items.push(Item::Text(t));
                 if self.opts.chrome {
                     self.reveal = Some((self.items.len() - 1, 0));
                 }
             }
-            Event::Text(t) => {
-                self.thinking = false;
-                match self.items.last_mut() {
-                    Some(Item::Text(s)) => s.push_str(&t),
-                    _ => {
-                        self.items.push(Item::Text(t));
-                        if self.opts.chrome {
-                            self.reveal = Some((self.items.len() - 1, 0));
-                        }
-                    }
-                }
-                if self.opts.chrome {
-                    self.tick(cx);
-                }
-            }
-            // Claude at work, also on a turn a mod started (its band's "Review").
-            Event::Thinking => (self.busy, self.thinking) = (true, true),
-            Event::Context(n) => (self.stats.context, self.busy) = (n, true),
-            Event::Taken(uuid) => {
-                if let Some(i) = self.queued.iter().position(|(u, _)| *u == uuid) {
-                    let (_, card) = self.queued.remove(i);
-                    self.items.push(card);
-                    (self.busy, self.thinking, self.to_bottom) = (true, true, true);
-                }
-            }
-            Event::Drawn { request, tree } => {
-                if request.starts_with("ui-band-") {
-                    self.band = Some(tree);
-                } else if let Some(pane) = request.strip_prefix("ui-pane-").and_then(|r| r.rsplit_once('-')).map(|(id, _)| id.to_string()) {
-                    if let Some(p) = self.panes.iter_mut().find(|p| p.0 == pane) {
-                        p.2 = Some(tree);
-                    }
-                }
-            }
-            Event::Redraw => self.redraw_mods(),
-            Event::Commands(c) => {
-                // Kept on disk: `/` suggests them before `claude` starts, after a restart too.
-                if let Ok(text) = serde_json::to_string(&c) {
-                    let _ = fs::create_dir_all(app_dir());
-                    let _ = crate::workspace::write_file(&app_dir().join("claude-commands.json"), &text);
-                }
-                self.commands = c;
-            }
-            Event::Panes(panes) => {
-                let old = std::mem::take(&mut self.panes);
-                self.panes = panes.into_iter().map(|(id, title)| {
-                    let tree = old.iter().find(|p| p.0 == id).and_then(|p| p.2.clone());
-                    (id, title, tree)
-                }).collect();
-                self.redraw_mods();
-            }
-            Event::Toast(plugin, text, ms) => {
-                self.toast = Some((plugin, text));
-                // At most 8 s: a toast is a passing word.
-                let wait = Duration::from_millis(ms.clamp(1500, 8000));
-                self._toast = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(wait).await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.toast = None;
-                        cx.notify();
-                    });
-                });
-            }
-            Event::Status(plugin, text) => match text {
-                Some(t) => _ = self.statuses.insert(plugin, t),
-                None => _ = self.statuses.remove(&plugin),
-            },
-            Event::ToolUse { id, name, input } => {
-                (self.busy, self.thinking) = (true, true);
-                *self.stats.tools.entry(label(&name)).or_default() += 1;
-                if let Some(f) = edited_file(&name, &input).filter(|f| !self.stats.files.contains(f)) {
-                    self.stats.files.push(f);
-                }
-                if !self.items.iter().any(|i| matches!(i, Item::Tool { id: i, .. } if *i == id)) {
-                    self.items.push(Item::Tool { id, name, input, result: None, ask: None });
-                }
-            }
-            Event::ToolResult { id, text, error } => {
-                if !error {
-                    self.blocked = None;
-                }
-                let mut edited = false;
-                for item in &mut self.items {
-                    if let Item::Tool { id: i, name, input, result, .. } = item
-                        && *i == id
-                    {
-                        edited = !error && edited_file(name, input).is_some();
-                        *result = Some((text.clone(), error));
-                    }
-                }
-                // Its edits show in the open tabs right away.
-                if edited && let Some(ws) = self.workspace.upgrade() {
-                    ws.update(cx, |ws, cx| ws.reload_from_disk(window, cx));
-                }
-            }
-            Event::Ask { request, tool_id, tool, input, rules } => {
-                let gate = self.opts.gate.clone().filter(|_| !matches!(tool.as_str(), "AskUserQuestion" | "ExitPlanMode"));
-                let verdict = gate.map_or(Verdict::Ask, |g| g(&tool, &input, MODES[self.mode].1, cx));
-                let settled = match verdict {
-                    Verdict::Ask => None,
-                    Verdict::Allow => Some((permission_response(&request, true, &input, None), None)),
-                    Verdict::Deny(why) => Some((deny_response(&request, &why), Some(why))),
-                };
-                if let Some((msg, refused)) = settled {
-                    if let Some(p) = &mut self.proc {
-                        p.send(msg);
-                    }
-                    // Its card says it was refused (the reason comes back as its result).
-                    if let Some(why) = refused {
-                        if let Some(Item::Tool { ask, .. }) = self.items.iter_mut().find(|i| matches!(i, Item::Tool { id, .. } if *id == tool_id && !tool_id.is_empty())) {
-                            *ask = Some((request, Some(false)));
-                        }
-                        self.blocked = Some(why);
-                    }
-                    return cx.notify();
-                }
-                if always_text(&rules).is_some() {
-                    self.suggested.insert(request.clone(), rules);
-                }
-                self.thinking = false;
-                // On its tool's card; a card of its own if that one is not there yet.
-                let card = self.items.iter_mut().find_map(|i| match i {
-                    Item::Tool { id, ask, .. } if *id == tool_id && !tool_id.is_empty() => Some(ask),
-                    _ => None,
-                });
-                match card {
-                    Some(ask) => *ask = Some((request, None)),
-                    None => self.items.push(Item::Tool { id: tool_id, name: tool, input, result: None, ask: Some((request, None)) }),
-                }
-            }
-            Event::Unsupported { request } => {
-                if let Some(p) = &mut self.proc {
-                    p.send(json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request, "error": "Non pris en charge par Akolade" } }));
-                }
-            }
-            Event::Result { error, text, secs, models } => {
-                let mut turn = Usage::default();
-                for (name, u, window) in models {
-                    turn.add(&u);
-                    self.stats.models.entry(name).or_default().add(&u);
-                    self.stats.window = self.stats.window.max(window);
-                }
-                self.stats.usage.add(&turn);
-                (self.stats.turns, self.stats.secs) = (self.stats.turns + 1, self.stats.secs + secs);
-                self.history.record(&day(0), &turn, 1, 0);
-                self.history.save();
-                // Messages still in line: Claude answers them next.
-                let more = !self.queued.is_empty();
-                (self.busy, self.thinking) = (more, more);
-                if std::mem::take(&mut self.restart) {
-                    self.proc = None;
-                }
-                if error {
-                    let text = if text.contains("/login") { "Vous n'êtes pas connecté à Claude Code : ouvrez-le dans le terminal (bouton en haut à droite) et tapez /login.".into() } else { text };
-                    self.items.push(Item::Notice(text, true));
-                }
-                if turn.tokens() > 0 {
-                    self.items.push(Item::Turn { secs, usage: turn });
-                }
-                self.review(cx);
-            }
-            Event::Limits(l) => self.limits = l,
-            Event::Stderr(line) => {
-                self.stderr.push(line);
-                if self.stderr.len() > 12 {
-                    self.stderr.remove(0);
-                }
-            }
-            Event::Exit => {
-                self.proc = None;
-                self._reader = Task::ready(());
-                let why = if self.stderr.is_empty() { "il s'est arrêté sans message.".to_string() } else { self.stderr.join("\n") };
-                if self.busy || self.session.is_none() {
-                    self.items.push(Item::Notice(format!("Claude Code s'est arrêté : {why}"), true));
-                }
-                self.end_turn();
+        }
+        if self.opts.chrome {
+            self.tick(cx);
+        }
+    }
+
+    fn on_taken(&mut self, uuid: &str) {
+        if let Some(i) = self.queued.iter().position(|(u, _)| u == uuid) {
+            let (_, card) = self.queued.remove(i);
+            self.items.push(card);
+            (self.busy, self.thinking, self.to_bottom) = (true, true, true);
+        }
+    }
+
+    fn on_drawn(&mut self, request: &str, tree: Value) {
+        if request.starts_with("ui-band-") {
+            self.band = Some(tree);
+        } else if let Some(pane) = request.strip_prefix("ui-pane-").and_then(|r| r.rsplit_once('-')).map(|(id, _)| id.to_string()) {
+            if let Some(p) = self.panes.iter_mut().find(|p| p.0 == pane) {
+                p.2 = Some(tree);
             }
         }
-        if streamed { self.throttle(cx) } else { cx.notify() }
+    }
+
+    fn on_commands(&mut self, c: Vec<(String, String, String)>) {
+        // Kept on disk: `/` suggests them before `claude` starts, after a restart too.
+        if let Ok(text) = serde_json::to_string(&c) {
+            let _ = fs::create_dir_all(app_dir());
+            let _ = crate::workspace::write_file(&app_dir().join("claude-commands.json"), &text);
+        }
+        self.commands = c;
+    }
+
+    fn on_panes(&mut self, panes: Vec<(String, String)>) {
+        let old = std::mem::take(&mut self.panes);
+        self.panes = panes.into_iter().map(|(id, title)| {
+            let tree = old.iter().find(|p| p.0 == id).and_then(|p| p.2.clone());
+            (id, title, tree)
+        }).collect();
+        self.redraw_mods();
+    }
+
+    fn on_toast(&mut self, plugin: String, text: String, ms: u64, cx: &mut Context<Self>) {
+        self.toast = Some((plugin, text));
+        // At most 8 s: a toast is a passing word.
+        let wait = Duration::from_millis(ms.clamp(1500, 8000));
+        self._toast = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            });
+        });
+    }
+
+    fn on_status(&mut self, plugin: String, text: Option<String>) {
+        match text {
+            Some(t) => _ = self.statuses.insert(plugin, t),
+            None => _ = self.statuses.remove(&plugin),
+        }
+    }
+
+    fn on_tool_use(&mut self, id: String, name: String, input: Value) {
+        (self.busy, self.thinking) = (true, true);
+        *self.stats.tools.entry(label(&name)).or_default() += 1;
+        if let Some(f) = edited_file(&name, &input).filter(|f| !self.stats.files.contains(f)) {
+            self.stats.files.push(f);
+        }
+        if !self.items.iter().any(|i| matches!(i, Item::Tool { id: i, .. } if *i == id)) {
+            self.items.push(Item::Tool { id, name, input, result: None, ask: None });
+        }
+    }
+
+    fn on_tool_result(&mut self, id: &str, text: String, error: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !error {
+            self.blocked = None;
+        }
+        let mut edited = false;
+        for item in &mut self.items {
+            if let Item::Tool { id: i, name, input, result, .. } = item
+                && *i == id
+            {
+                edited = !error && edited_file(name, input).is_some();
+                *result = Some((text.clone(), error));
+            }
+        }
+        // Its edits show in the open tabs right away.
+        if edited && let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| ws.reload_from_disk(window, cx));
+        }
+    }
+
+    /// A permission request: settled by the panel's gate, else shown on its tool's card.
+    fn on_ask(&mut self, request: String, tool_id: String, tool: String, input: Value, rules: Value, cx: &mut Context<Self>) {
+        let gate = self.opts.gate.clone().filter(|_| !matches!(tool.as_str(), "AskUserQuestion" | "ExitPlanMode"));
+        let verdict = gate.map_or(Verdict::Ask, |g| g(&tool, &input, MODES[self.mode].1, cx));
+        let settled = match verdict {
+            Verdict::Ask => None,
+            Verdict::Allow => Some((permission_response(&request, true, &input, None), None)),
+            Verdict::Deny(why) => Some((deny_response(&request, &why), Some(why))),
+        };
+        if let Some((msg, refused)) = settled {
+            if let Some(p) = &mut self.proc {
+                p.send(msg);
+            }
+            // Its card says it was refused (the reason comes back as its result).
+            if let Some(why) = refused {
+                if let Some(Item::Tool { ask, .. }) = self.items.iter_mut().find(|i| matches!(i, Item::Tool { id, .. } if *id == tool_id && !tool_id.is_empty())) {
+                    *ask = Some((request, Some(false)));
+                }
+                self.blocked = Some(why);
+            }
+            return;
+        }
+        if always_text(&rules).is_some() {
+            self.suggested.insert(request.clone(), rules);
+        }
+        self.thinking = false;
+        // On its tool's card; a card of its own if that one is not there yet.
+        let card = self.items.iter_mut().find_map(|i| match i {
+            Item::Tool { id, ask, .. } if *id == tool_id && !tool_id.is_empty() => Some(ask),
+            _ => None,
+        });
+        match card {
+            Some(ask) => *ask = Some((request, None)),
+            None => self.items.push(Item::Tool { id: tool_id, name: tool, input, result: None, ask: Some((request, None)) }),
+        }
+    }
+
+    fn on_unsupported(&mut self, request: &str) {
+        if let Some(p) = &mut self.proc {
+            p.send(json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request, "error": "Non pris en charge par Akolade" } }));
+        }
+    }
+
+    /// End of a turn: its usage counted and saved, its error shown.
+    fn on_result(&mut self, error: bool, text: String, secs: f64, models: Vec<(String, Usage, u64)>, cx: &mut Context<Self>) {
+        let mut turn = Usage::default();
+        for (name, u, window) in models {
+            turn.add(&u);
+            self.stats.models.entry(name).or_default().add(&u);
+            self.stats.window = self.stats.window.max(window);
+        }
+        self.stats.usage.add(&turn);
+        (self.stats.turns, self.stats.secs) = (self.stats.turns + 1, self.stats.secs + secs);
+        self.history.record(&day(0), &turn, 1, 0);
+        self.history.save();
+        // Messages still in line: Claude answers them next.
+        let more = !self.queued.is_empty();
+        (self.busy, self.thinking) = (more, more);
+        if std::mem::take(&mut self.restart) {
+            self.proc = None;
+        }
+        if error {
+            let text = if text.contains("/login") { "Vous n'êtes pas connecté à Claude Code : ouvrez-le dans le terminal (bouton en haut à droite) et tapez /login.".into() } else { text };
+            self.items.push(Item::Notice(text, true));
+        }
+        if turn.tokens() > 0 {
+            self.items.push(Item::Turn { secs, usage: turn });
+        }
+        self.review(cx);
+    }
+
+    fn on_stderr(&mut self, line: String) {
+        self.stderr.push(line);
+        if self.stderr.len() > 12 {
+            self.stderr.remove(0);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.proc = None;
+        self._reader = Task::ready(());
+        let why = if self.stderr.is_empty() { "il s'est arrêté sans message.".to_string() } else { self.stderr.join("\n") };
+        if self.busy || self.session.is_none() {
+            self.items.push(Item::Notice(format!("Claude Code s'est arrêté : {why}"), true));
+        }
+        self.end_turn();
     }
 
     /// One redraw for what streamed in the last tenth of a second: N panels streaming at
