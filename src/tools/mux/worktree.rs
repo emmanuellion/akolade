@@ -38,13 +38,23 @@ fn repo_of(dir: &Path) -> Option<PathBuf> {
     gitdir.parent()?.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// The worktree goes; what it had not committed is committed first on its branch
-/// ("travail en cours"), so the branch keeps everything.
-pub fn remove(dir: &Path) {
-    if crate::git::status(dir).is_ok_and(|s| !s.changes.is_empty()) {
-        let _ = crate::git::git(dir, &["add", "-A"]);
-        let _ = crate::git::git(dir, &["-c", "user.name=Akolade", "-c", "user.email=akolade@localhost", "commit", "-q", "--no-verify", "-m", "Travail en cours de la session, gardé à sa fermeture"]);
+/// What it had not committed is committed on its branch ("travail en cours"), so the
+/// branch keeps everything. Err: it could not be, the folder alone has that work.
+fn rescue(dir: &Path) -> Result<(), String> {
+    let git = |args: &[&str]| crate::git::git(dir, args);
+    let head = git(&["symbolic-ref", "-q", "HEAD"]).map_err(|e| if e.is_empty() { "aucune branche en cours (un rebase interrompu ?)".to_string() } else { e })?;
+    // The queue's own worktree: what its tests left there is nobody's work.
+    if head.trim() == format!("refs/heads/{}", super::queue::BRANCH) || crate::git::status(dir)?.changes.is_empty() {
+        return Ok(());
     }
+    git(&["add", "-A"])?;
+    git(&["-c", "user.name=Akolade", "-c", "user.email=akolade@localhost", "commit", "-q", "--no-verify", "-m", "Travail en cours de la session, gardé à sa fermeture"])?;
+    if crate::git::status(dir)?.changes.is_empty() { Ok(()) } else { Err("des fichiers n'ont pas pu être commités".into()) }
+}
+
+/// The worktree goes, its work safe on its branch; else it stays (Err: why).
+pub fn remove(dir: &Path) -> Result<(), String> {
+    rescue(dir)?;
     crate::trust::unlink(dir);
     match repo_of(dir) {
         Some(repo) if crate::git::worktree_remove(&repo, dir).is_ok() => {}
@@ -55,6 +65,7 @@ pub fn remove(dir: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 /// The worktree folders under `base` that no session uses (`keep`): left by a crash or a kill.
@@ -73,16 +84,21 @@ pub fn orphans(base: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Removes the orphans (at launch); empty project folders go too.
-pub fn cleanup(base: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
-    let gone = orphans(base, keep);
-    for dir in &gone {
-        remove(dir);
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::remove_dir(parent); // only if empty
+/// Removes the orphans (at launch); empty project folders go too. Returns those kept, with
+/// why: their work could not be put on their branch.
+pub fn cleanup(base: &Path, keep: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    let mut kept = vec![];
+    for dir in orphans(base, keep) {
+        // Trusted as its project is: else a repository with hooks would refuse the commit.
+        if let Some(repo) = repo_of(&dir) {
+            crate::trust::link(&dir, &repo);
+        }
+        match remove(&dir) {
+            Ok(()) => _ = dir.parent().map(std::fs::remove_dir), // only if empty
+            Err(e) => kept.push((dir, e)),
         }
     }
-    gone
+    kept
 }
 
 #[cfg(test)]
@@ -115,14 +131,21 @@ mod tests {
         std::fs::write(a.join("nouveau.txt"), "brouillon").unwrap();
         // `b` belongs to a running session; `a` was left behind.
         assert_eq!(orphans(&base, std::slice::from_ref(&b)), vec![a.clone()]);
-        assert_eq!(cleanup(&base, std::slice::from_ref(&b)), vec![a.clone()]);
+        // Git is busy there (a leftover lock): nothing can be committed, so nothing goes.
+        let lock = PathBuf::from(crate::git::git(&a, &["rev-parse", "--git-path", "index.lock"]).unwrap().trim());
+        let lock = if lock.is_absolute() { lock } else { a.join(lock) };
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(cleanup(&base, std::slice::from_ref(&b)).len(), 1);
+        assert!(a.join("nouveau.txt").exists(), "kept with its work");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(cleanup(&base, std::slice::from_ref(&b)), vec![]);
         assert!(!a.exists() && b.exists());
         assert!(crate::git::branches(&repo).contains(&"session/front".to_string()), "its branch stays");
         assert_eq!(g(&["show", "session/front:nouveau.txt"]), "brouillon", "its uncommitted work is on its branch");
-        // A worktree whose project is gone: its folder is deleted all the same.
+        // A worktree whose project is not there (maybe a drive unplugged): its folder stays.
         std::fs::remove_dir_all(&repo).unwrap();
-        cleanup(&base, &[]);
-        assert!(!b.exists());
+        assert_eq!(cleanup(&base, &[]).len(), 1);
+        assert!(b.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

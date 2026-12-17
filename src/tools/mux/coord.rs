@@ -48,6 +48,15 @@ pub struct SessionInfo {
     pub terminal: Option<bool>,
 }
 
+impl SessionInfo {
+    /// A path the session gives (from the folder it works in, or absolute), from its checkout's root.
+    fn rel(&self, path: &str) -> Option<String> {
+        let root = self.checkout.to_string_lossy();
+        let from_cwd = || normalize(&root, &format!("{}/{path}", self.cwd.display()));
+        (!path.starts_with(['/', '\\']) && !drive(path)).then(from_cwd).flatten().or_else(|| normalize(&root, path))
+    }
+}
+
 /// A file a session holds: no other session of its project may write it until released or expired.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lease {
@@ -186,11 +195,15 @@ impl Coordinator {
     }
 }
 
+/// "C:…"
+fn drive(s: &str) -> bool {
+    s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
 /// `path` relative to `root`, `/`-separated, without `.` or `..` (None: outside `root`).
 /// Windows paths too: `\` and `/` alike, drive letters and case not told apart.
 pub fn normalize(root: &str, path: &str) -> Option<String> {
     let unify = |s: &str| s.replace('\\', "/");
-    let drive = |s: &str| s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic();
     let (root, path) = (unify(root), unify(path));
     let windows = drive(&root);
     let full = if path.starts_with('/') || drive(&path) { path } else { format!("{root}/{path}") };
@@ -224,6 +237,11 @@ impl Coordinator {
 
     fn key_of(&self, id: &str) -> Option<String> {
         self.session(id).map(|s| super::project::key(&s.project))
+    }
+
+    /// Its work is being brought back right now.
+    pub fn merging(&self, id: &str) -> bool {
+        self.projects.values().any(|p| p.merging.as_ref().is_some_and(|r| r.session == id))
     }
 
     /// The other sessions of `id`'s project.
@@ -307,7 +325,7 @@ impl Coordinator {
         let Some(me) = self.session(id).cloned() else { return (vec![], vec![]) };
         let (mut taken, mut refused) = (vec![], vec![]);
         for path in paths {
-            let Some(rel) = normalize(&me.checkout.to_string_lossy(), path) else {
+            let Some(rel) = me.rel(path) else {
                 refused.push((path.clone(), String::new(), "hors du projet".into()));
                 continue;
             };
@@ -327,10 +345,10 @@ impl Coordinator {
     /// `release_files`: its own leases on `paths` (all of them if empty) go.
     pub fn release(&mut self, id: &str, paths: &[String], now: u64) -> usize {
         let Some(me) = self.session(id).cloned() else { return 0 };
-        let rels: Vec<String> = paths.iter().filter_map(|p| normalize(&me.checkout.to_string_lossy(), p)).collect();
+        let rels: Vec<String> = paths.iter().filter_map(|p| me.rel(p)).collect();
         let key = super::project::key(&me.project);
         let Some(p) = self.projects.get_mut(&key) else { return 0 };
-        let gone: Vec<String> = p.leases.iter().filter(|l| l.owner == id && (rels.is_empty() || rels.contains(&l.path))).map(|l| l.path.clone()).collect();
+        let gone: Vec<String> = p.leases.iter().filter(|l| l.owner == id && (paths.is_empty() || rels.contains(&l.path))).map(|l| l.path.clone()).collect();
         p.leases.retain(|l| !gone.contains(&l.path));
         self.freed(&key, &gone, now);
         gone.len()

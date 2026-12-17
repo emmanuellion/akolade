@@ -3,7 +3,11 @@
 //! only if the project still builds and passes its tests. Never pushed; merged into your
 //! branch only by your click.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::{AtomicU32, Ordering}, mpsc},
+    time::Duration,
+};
 
 use crate::git::{self, Integration};
 
@@ -15,6 +19,10 @@ const OLD_BRANCH: &str = "akolade/integration";
 /// Set on the branch the queue made (`git config branch.integration.multiplexeur`): a
 /// branch `integration` of the user's own is never taken for it.
 const MARK: &str = "branch.integration.multiplexeur";
+/// Where the branch was before the merge being tried; found at the next one, Akolade quit meanwhile.
+const BEFORE: &str = "refs/multiplexeur/avant-fusion";
+/// A build and its tests, at most: a test that never ends must not hold the queue for good.
+const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 fn has_branch(project: &Path, branch: &str) -> bool {
     git::git(project, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
@@ -51,6 +59,19 @@ pub fn prepare(base: &Path, project: &Path) -> Result<PathBuf, String> {
 /// (build and tests: Ok(summary) or Err(output)). Kept only if both pass; else the
 /// worktree is back where it was. (merged, report for the session and the panel).
 pub fn integrate(dir: &Path, req: &MergeRequest, name: &str, check: impl Fn(&Path) -> Result<String, String>) -> (bool, String) {
+    // Its files as committed (the last tests may have changed some), without a merge cut short.
+    let back = |to: &str| git::git(dir, &["reset", "--hard", "-q", to]).and_then(|_| git::git(dir, &["clean", "-fdq"]));
+    let before = git::git(dir, &["rev-parse", "--verify", "--quiet", BEFORE]).or_else(|_| git::git(dir, &["rev-parse", "HEAD"])).map(|h| h.trim().to_string());
+    let before = match before.and_then(|b| back(&b).and_then(|_| git::git(dir, &["update-ref", BEFORE, &b])).map(|_| b)) {
+        Ok(b) => b,
+        Err(e) => return (false, format!("La branche {BRANCH} n'a pas pu être préparée : {e}")),
+    };
+    let done = try_merge(dir, req, name, check, || _ = back(&before));
+    let _ = git::git(dir, &["update-ref", "-d", BEFORE]);
+    done
+}
+
+fn try_merge(dir: &Path, req: &MergeRequest, name: &str, check: impl Fn(&Path) -> Result<String, String>, undo: impl Fn()) -> (bool, String) {
     let message = format!("Fusion de {} ({name}) : {}", req.branch, req.summary);
     match git::merge(dir, &req.branch, &message) {
         Integration::Conflict(files) => {
@@ -63,10 +84,27 @@ pub fn integrate(dir: &Path, req: &MergeRequest, name: &str, check: impl Fn(&Pat
         Ok(summary) => (true, format!("Fusionnée dans {BRANCH}. {summary}")),
         Err(output) => {
             // Undone: the integration branch stays as it was before this merge.
-            let _ = git::git(dir, &["reset", "--hard", "-q", "ORIG_HEAD"]);
+            undo();
             (false, format!("Build ou tests en échec après la fusion : rien n'a été gardé. Corrige dans ton worktree (en partant de {BRANCH} si besoin), commite, puis request_merge à nouveau.\n\n{output}"))
         }
     }
+}
+
+/// `run`, then whether it passed `limit` (`stop` is called then: it must make `run` return).
+fn within<T>(limit: Duration, stop: impl Fn() + Send, run: impl FnOnce() -> T) -> (T, bool) {
+    let (done, ended) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let watch = s.spawn(move || {
+            let late = ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+            if late {
+                stop();
+            }
+            late
+        });
+        let out = run();
+        drop(done);
+        (out, watch.join().unwrap_or(false))
+    })
 }
 
 /// The project's own build and tests, as the Tests tool runs them (cargo, go, pytest, jest, vitest).
@@ -76,7 +114,11 @@ pub fn project_check(dir: &Path) -> Result<String, String> {
         // shortcut: nothing to run is not a failure; a project without tests is merged unchecked (said so).
         return Ok("Aucun test détecté dans le projet : la fusion n'a pas été vérifiée.".into());
     };
-    let report = execute(runner, dir, &[], &std::sync::atomic::AtomicU32::new(0));
+    let pid = AtomicU32::new(0);
+    let (report, late) = within(CHECK_LIMIT, || crate::platform::kill_tree(pid.load(Ordering::Relaxed)), || execute(runner, dir, &[], &pid));
+    if late {
+        return Err(format!("{} : arrêtés après {} minutes sans avoir fini.", runner.label(), CHECK_LIMIT.as_secs() / 60));
+    }
     // Each failure with its first lines (the panic's place, then what was expected).
     let failed: Vec<String> = report.tests.iter().filter(|t| t.status == Status::Failed).map(|t| format!("- {} : {}", t.name, t.message.lines().take(4).collect::<Vec<_>>().join(" "))).collect();
     match (report.error, failed.is_empty()) {
@@ -137,6 +179,14 @@ mod tests {
         let (merged, report) = integrate(&dir, &c, "c", check);
         assert!(!merged && report.contains("faux : 2+2=5"), "{report}");
         assert_eq!(g(&dir, &["rev-parse", "HEAD"]), head, "nothing kept");
+        // Akolade quit during the tests: the merge is there, not yet judged. Tried again, it still goes.
+        g(&dir, &["update-ref", BEFORE, head.trim()]);
+        g(&dir, &["-c", "user.name=T", "-c", "user.email=t@e.st", "merge", "-q", "--no-ff", "-m", "coupée", "session/c"]);
+        assert!(!integrate(&dir, &c, "c", check).0);
+        assert_eq!(g(&dir, &["rev-parse", "HEAD"]), head, "a merge cut short is not kept either");
+        // Files its tests changed or made do not block the next branch.
+        std::fs::write(dir.join("calc.txt"), "modifié par les tests\n").unwrap();
+        std::fs::write(dir.join("sortie.txt"), "x").unwrap();
         // A conflict: refused too, nothing left behind.
         std::fs::write(wt.join("calc.txt"), "1+1=2\n3+3=6\n").unwrap();
         g(&wt, &["-c", "user.name=T", "-c", "user.email=t@e.st", "commit", "-qam", "c2"]);
@@ -150,6 +200,14 @@ mod tests {
         // The user's branch never moved.
         assert_eq!(g(&repo, &["log", "--format=%s", "-1"]).trim(), "init");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_check_that_never_ends_is_stopped() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let run = || while !stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(5)) };
+        assert!(within(Duration::from_millis(50), || stop.store(true, Ordering::Relaxed), run).1);
+        assert_eq!(within(Duration::from_secs(60), || (), || 3), (3, false));
     }
 
     #[test]

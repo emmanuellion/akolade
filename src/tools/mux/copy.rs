@@ -5,8 +5,9 @@
 //! sides' reasons. Then the copy starts again from the folder as it now is.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
@@ -66,7 +67,8 @@ pub fn create(base: &Path, project: &Path, slug: &str) -> Result<PathBuf, String
         }
     }
     clone_tree(project, &dir, false, true).map_err(|e| format!("copie du projet impossible : {e}"))?;
-    clone_tree(project, &start_of(&dir), true, true).map_err(|e| format!("copie du point de départ impossible : {e}"))?;
+    // From the copy, not the project: a file changed there meanwhile would pass for the session's work.
+    clone_tree(&dir, &start_of(&dir), true, true).map_err(|e| format!("copie du point de départ impossible : {e}"))?;
     mark(&dir);
     crate::trust::link(&dir, project);
     Ok(dir)
@@ -123,6 +125,24 @@ fn files(root: &Path) -> BTreeSet<String> {
 
 fn read(root: &Path, rel: &str) -> Option<Vec<u8>> {
     std::fs::read(root.join(rel)).ok()
+}
+
+fn digest(content: &Option<Vec<u8>>) -> u64 {
+    let mut h = DefaultHasher::new();
+    content.hash(&mut h);
+    h.finish()
+}
+
+/// `rel` in the starting point is now `content` (None: absent).
+fn set_start(start: &Path, rel: &str, content: &Option<Vec<u8>>) -> std::io::Result<()> {
+    let path = start.join(rel);
+    // A link there is replaced, never written through.
+    delete(&path)?;
+    let Some(content) = content else { return Ok(()) };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
 }
 
 /// A file (or a link) gone; nothing if it is not there.
@@ -217,16 +237,32 @@ impl Merged {
 }
 
 /// The copy's work into `project`, then the copy (and its starting point) brought to the project's
-/// state, but for what was left. `resolve` settles a conflict: the final content (None: deleted), and why.
+/// state, but for what was left and what the session wrote meanwhile. `resolve` settles a conflict:
+/// the final content (None: deleted), and why. It may take minutes: each side is looked at again after.
 pub fn merge(project: &Path, copy: &Path, resolve: impl Fn(&Conflict) -> Result<(Option<String>, String), String>) -> Merged {
     let start = start_of(copy);
     let mut out = Merged::default();
     let paths: BTreeSet<String> = files(copy).union(&files(&start)).cloned().collect();
+    // The copy as the merge read it: the digests, and what the session had changed.
+    let (mut seen, mut mine) = (BTreeMap::new(), BTreeMap::new());
     for rel in &paths {
         let (s, c, p) = (read(&start, rel), read(copy, rel), read(project, rel));
+        if c.is_none() && !copy.is_dir() {
+            // The whole copy went: its files are not deletions.
+            out.left.push((rel.clone(), "la copie n'est plus là.".into()));
+            return out;
+        }
+        seen.insert(rel.clone(), digest(&c));
+        if c != s {
+            mine.insert(rel.clone(), c.clone());
+        }
         if c == s || c == p {
             continue;
         }
+        let write = |content: Option<&str>| match read(project, rel) == p {
+            true => put(project, rel, content).map_err(|e| format!("écriture impossible ({e}).")),
+            false => Err("modifié dans le projet pendant la réintégration : redemande-la.".to_string()),
+        };
         if p == s {
             match take(project, copy, rel) {
                 Ok(()) => out.taken.push(rel.clone()),
@@ -245,16 +281,16 @@ pub fn merge(project: &Path, copy: &Path, resolve: impl Fn(&Conflict) -> Result<
         let lines = merge_lines(st.as_deref().unwrap_or(""), pt.as_deref().unwrap_or(""), ct.as_deref().unwrap_or(""));
         match lines {
             // Both kept the file: their changes are in different places.
-            Some(Ok(merged)) if pt.is_some() && ct.is_some() => match put(project, rel, Some(&merged)) {
+            Some(Ok(merged)) if pt.is_some() && ct.is_some() => match write(Some(&merged)) {
                 Ok(()) => out.merged.push(rel.clone()),
-                Err(e) => out.left.push((rel.clone(), format!("écriture impossible ({e})."))),
+                Err(e) => out.left.push((rel.clone(), e)),
             },
             lines => {
                 let conflict = Conflict { path: rel.clone(), start: st, project: pt, copy: ct, markers: lines.and_then(Result::err) };
                 match resolve(&conflict) {
-                    Ok((content, why)) => match put(project, rel, content.as_deref()) {
+                    Ok((content, why)) => match write(content.as_deref()) {
                         Ok(()) => out.settled.push((rel.clone(), why)),
-                        Err(e) => out.left.push((rel.clone(), format!("écriture impossible ({e})."))),
+                        Err(e) => out.left.push((rel.clone(), e)),
                     },
                     Err(e) => out.left.push((rel.clone(), e)),
                 }
@@ -265,12 +301,18 @@ pub fn merge(project: &Path, copy: &Path, resolve: impl Fn(&Conflict) -> Result<
     let left: BTreeSet<&String> = out.left.iter().map(|l| &l.0).collect();
     let all: BTreeSet<String> = files(project).union(&paths).cloned().chain(files(copy)).collect();
     for rel in all.iter().filter(|r| !left.contains(r)) {
-        let now = read(project, rel);
-        if read(&start, rel) != now {
-            let _ = take(&start, project, rel);
+        let (now, c) = (read(project, rel), read(copy, rel));
+        if digest(&c) != seen.get(rel).copied().unwrap_or_else(|| digest(&None)) {
+            // Written by the session since: kept, its changes counted from what was merged.
+            if let Some(merged) = mine.get(rel) {
+                let _ = set_start(&start, rel, merged);
+            }
+            continue;
         }
-        if read(copy, rel) != now {
-            let _ = take(copy, project, rel);
+        // The starting point only once the copy follows: ahead of it, the copy's old version
+        // would pass for the session's work.
+        if (c == now || take(copy, project, rel).is_ok()) && read(&start, rel) != now {
+            let _ = set_start(&start, rel, &now);
         }
     }
     mark(copy);
@@ -472,6 +514,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy.join("src/b.txt")).unwrap(), "encore la copie\n");
         remove(&copy);
         assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn what_changes_during_a_merge_is_never_lost() {
+        let tmp = std::env::temp_dir().join(format!("akolade-mux-copy-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (proj, base) = (tmp.join("p"), tmp.join("copies"));
+        std::fs::create_dir_all(&proj).unwrap();
+        for f in ["a", "b", "z"] {
+            std::fs::write(proj.join(f), "0\n").unwrap();
+        }
+        let copy = create(&base, &proj, "s").unwrap();
+        let text = |root: &Path, f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+        // `a` and `b` changed on both sides; `c` by the session only.
+        for f in ["a", "b"] {
+            std::fs::write(copy.join(f), "copie\n").unwrap();
+            std::fs::write(proj.join(f), "projet\n").unwrap();
+        }
+        std::fs::write(copy.join("c"), "1\n").unwrap();
+        let done = merge(&proj, &copy, |c| {
+            if c.path == "a" {
+                // While Claude settles: you save `a`, the session goes on with `z` and a new file.
+                std::fs::write(proj.join("a"), "enregistré\n").unwrap();
+                std::fs::write(copy.join("z"), "suite\n").unwrap();
+                std::fs::write(copy.join("neuf"), "neuf\n").unwrap();
+            }
+            Ok((Some("tranché\n".into()), "les deux".into()))
+        });
+        assert_eq!(text(&proj, "a"), "enregistré\n", "your save is not overwritten");
+        assert_eq!(done.left.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!((text(&proj, "b"), text(&copy, "b")), ("tranché\n".into(), "tranché\n".into()));
+        assert_eq!(text(&copy, "neuf"), "neuf\n", "the session's new file stays");
+        assert!(has_changes(&copy), "and comes back next time");
+        merge(&proj, &copy, |_| Ok((Some("fin\n".into()), String::new())));
+        assert_eq!((text(&proj, "z"), text(&proj, "neuf"), text(&proj, "c")), ("suite\n".into(), "neuf\n".into(), "1\n".into()));
+        // The copy deleted under a merge: nothing in the project goes with it.
+        std::fs::remove_dir_all(&copy).unwrap();
+        assert_eq!(merge(&proj, &copy, |_| Err(String::new())).left.len(), 1);
+        assert_eq!((text(&proj, "b"), text(&proj, "c")), ("tranché\n".into(), "1\n".into()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

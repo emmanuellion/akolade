@@ -172,7 +172,12 @@ impl MuxView {
         let base = worktree::base();
         let mut keep: Vec<PathBuf> = restored.iter().filter(|s| s.mode == WorkMode::Isolated).map(|s| s.checkout.clone()).collect();
         keep.extend(restored.iter().map(|s| queue::dir(&base, &s.project)));
-        cx.background_executor().spawn(async move { worktree::cleanup(&base, &keep) }).detach();
+        cx.background_executor().spawn(async move {
+            for (dir, why) in worktree::cleanup(&base, &keep) {
+                coord::with(|c| c.note(None, format!("Un ancien worktree garde du travail non commité ({why}) : {}", dir.display()), coord::now()));
+            }
+            coord::changed();
+        }).detach();
         // Copies no session uses: removed, unless they hold work not brought back.
         let copies: Vec<PathBuf> = restored.iter().filter(|s| s.mode == WorkMode::Copy).map(|s| s.checkout.clone()).collect();
         cx.background_executor().spawn(async move { copy::cleanup(&copy::base(), &copies) }).detach();
@@ -755,19 +760,23 @@ impl MuxView {
             // A copy goes unless it holds work not brought back: then it stays, and says where.
             match (slot.mode, slot.worktree.clone()) {
                 (WorkMode::Copy, Some(dir)) => {
-                    let (name, project) = (slot.name.clone(), slot.project.clone());
+                    let (id, name, project) = (slot.id.clone(), slot.name.clone(), slot.project.clone());
                     drop(slot);
-                    let kept = cx.background_executor().spawn({
-                        let dir = dir.clone();
-                        async move {
-                            let kept = copy::has_changes(&dir);
-                            if !kept {
-                                copy::remove(&dir);
-                            }
-                            kept
+                    cx.spawn(async move |_, cx| {
+                        // Its merge is reading it: deleted now, its files would pass for deletions.
+                        while coord::with(|c| c.merging(&id)) {
+                            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
                         }
-                    });
-                    cx.spawn(async move |_, _| {
+                        let kept = cx.background_executor().spawn({
+                            let dir = dir.clone();
+                            async move {
+                                let kept = copy::has_changes(&dir);
+                                if !kept {
+                                    copy::remove(&dir);
+                                }
+                                kept
+                            }
+                        });
                         if kept.await {
                             coord::with(|c| c.note(Some(&project), format!("La copie de {name} garde du travail non réintégré : {}", dir.display()), coord::now()));
                             coord::changed();
@@ -776,8 +785,16 @@ impl MuxView {
                     .detach();
                 }
                 (_, Some(wt)) => {
+                    let (name, project) = (slot.name.clone(), slot.project.clone());
                     drop(slot);
-                    cx.background_executor().spawn(async move { worktree::remove(&wt) }).detach();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(why) = worktree::remove(&wt) {
+                                coord::with(|c| c.note(Some(&project), format!("Le worktree de {name} garde du travail non commité ({why}) : {}", wt.display()), coord::now()));
+                                coord::changed();
+                            }
+                        })
+                        .detach();
                 }
                 _ => {}
             }
@@ -1534,23 +1551,24 @@ struct Row {
 /// (macOS: /var is /private/var); a new file through its folder.
 fn canonical_file(path: &str) -> String {
     let p = Path::new(path);
-    let canon = crate::platform::canonical(p).ok().or_else(|| {
-        let parent = crate::platform::canonical(p.parent()?).ok()?;
-        Some(parent.join(p.file_name()?))
-    });
+    // A file to be made, maybe in folders to be made: from the first one there is.
+    let canon = p.ancestors().find_map(|a| Some(crate::platform::canonical(a).ok()?.join(p.strip_prefix(a).ok()?)));
     canon.map_or_else(|| path.to_string(), |c| c.to_string_lossy().into_owned())
 }
 
 /// The leases, at each permission request: a write to a file another session of the
 /// project holds is refused (with who and why); a free one is taken. The modes that would
-/// skip `can_use_tool` are played here ("Modifs auto": writes allowed; "Tout autoriser": all).
+/// skip `can_use_tool` are played here ("Modifs auto": writes in its own folder allowed, the
+/// others asked; "Tout autoriser": all).
 fn gate_for(id: String) -> claude::Gate {
     std::rc::Rc::new(move |tool, input, mode, _| {
         let write = matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit");
+        let mut outside = false;
         if write {
             let path = canonical_file(input["file_path"].as_str().or(input["notebook_path"].as_str()).unwrap_or_default());
             let check = coord::with(|c| c.check_write(&id, &path, coord::now()));
             coord::changed();
+            outside = matches!(check, coord::WriteCheck::Outside);
             if let coord::WriteCheck::Held { name, intent, .. } = check {
                 return claude::Verdict::Deny(format!(
                     "Refusé par Akolade : ce fichier est réservé par la session « {name} » ({intent}). Ne le modifie pas maintenant : avance sur autre chose, ou écris-lui (send_message) pour qu'elle le libère, puis réessaie."
@@ -1559,7 +1577,7 @@ fn gate_for(id: String) -> claude::Gate {
         }
         match mode {
             "bypassPermissions" => claude::Verdict::Allow,
-            "acceptEdits" if write => claude::Verdict::Allow,
+            "acceptEdits" if write && !outside => claude::Verdict::Allow,
             _ => claude::Verdict::Ask,
         }
     })
