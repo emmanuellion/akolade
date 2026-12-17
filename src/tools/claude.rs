@@ -1457,7 +1457,7 @@ impl ClaudeSession {
 
     fn on_init(&mut self, session: String, model: String, subscription: bool) {
         if self.session.is_none() {
-            self.history.record(&day(0), &Usage::default(), 0, 1);
+            self.history = History::add(&Usage::default(), 0, 1);
         }
         (self.session, self.model_name, self.subscription) = (Some(session), model, subscription);
     }
@@ -1624,8 +1624,7 @@ impl ClaudeSession {
         }
         self.stats.usage.add(&turn);
         (self.stats.turns, self.stats.secs) = (self.stats.turns + 1, self.stats.secs + secs);
-        self.history.record(&day(0), &turn, 1, 0);
-        self.history.save();
+        self.history = History::add(&turn, 1, 0);
         // Messages still in line: Claude answers them next.
         let more = !self.queued.is_empty();
         (self.busy, self.thinking) = (more, more);

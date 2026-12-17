@@ -45,7 +45,8 @@ pub struct Var {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
-    /// As in the file (without its `\n`): written back unchanged unless edited.
+    /// As in the file (without its last `\n`; several lines for a quoted value that has them):
+    /// written back unchanged unless edited.
     raw: String,
     pub var: Option<Var>,
 }
@@ -57,6 +58,32 @@ pub fn is_secret(key: &str) -> bool {
 
 pub fn valid_key(key: &str) -> bool {
     !key.is_empty() && !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// Where the quote `q` that opened `body` closes. In double quotes (like sh) `\"` and
+/// `\\` are escapes; others (`\n`) stay as text.
+fn closing(body: &str, q: char) -> Option<usize> {
+    let mut escaped = false;
+    body.char_indices()
+        .find(|&(_, c)| {
+            let closes = c == q && !escaped;
+            escaped = q == '"' && c == '\\' && !escaped;
+            closes
+        })
+        .map(|(i, _)| i)
+}
+
+/// The end of the variable starting `text`, when its quoted value goes on over the next lines.
+fn multi_line_end(text: &str) -> Option<usize> {
+    let line = text.split('\n').next()?;
+    if parse_line(line)?.quote.is_some() {
+        return None;
+    }
+    let value = &line[line.find('=')? + 1..];
+    let open = line.len() - value.trim_start().len();
+    let q = line[open..].chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let end = open + 1 + closing(&text[open + 1..], q)?;
+    Some(text[end..].find('\n').map_or(text.len(), |n| end + n))
 }
 
 /// A `KEY=value` line, or `None` (comment, blank, anything else: kept as is).
@@ -74,19 +101,12 @@ pub fn parse_line(raw: &str) -> Option<Var> {
     let trimmed = rest.trim_start();
     if let Some(q) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
         let body = &trimmed[1..];
-        let mut escaped = false;
-        // In double quotes (like sh) `\"` and `\\` are escapes; others (`\n`) stay as text.
-        let end = body.char_indices().find(|&(_, c)| {
-            let closes = c == q && !escaped;
-            escaped = q == '"' && c == '\\' && !escaped;
-            closes
-        });
-        if let Some((i, _)) = end {
+        if let Some(i) = closing(body, q) {
             let inner = &body[..i];
             let value = if q == '"' { unescape(inner) } else { inner.to_string() };
             return Some(Var { key: key.into(), value, export, quote: Some(q), tail: body[i + 1..].into() });
         }
-        // shortcut: an unclosed (multi-line) quoted value reads as plain text on its first line; parse continuation lines if asked.
+        // Never closed, down to the end of the file: plain text, as dotenv reads it.
     }
     // Unquoted: a `#` after a space starts a comment.
     let cut = rest.char_indices().find(|&(i, c)| c == '#' && rest[..i].ends_with(char::is_whitespace)).map_or(rest.len(), |(i, _)| i);
@@ -128,10 +148,14 @@ fn escape(value: &str) -> String {
 
 /// The line for a changed variable: its `export`, quote and inline comment kept.
 fn render_var(v: &Var, cr: bool) -> String {
-    let needs_quotes = v.value.contains(char::is_whitespace) || v.value.starts_with(['"', '\'', '#']);
+    let needs_quotes = v.value.contains(char::is_whitespace) || v.value.starts_with(['"', '\'']) || v.value.contains('#');
+    // Single quotes hold a value as it is; in double ones, dotenv reads `\"` back as two
+    // characters and `\n` as a line break.
+    let single = !v.value.contains('\'');
     let quote = match v.quote {
-        Some('\'') if v.value.contains('\'') => Some('"'),
-        None if needs_quotes => Some('"'),
+        Some('\'') if !single => Some('"'),
+        Some('"') if single && v.value.contains('"') => Some('\''),
+        None if needs_quotes => Some(if single && v.value.contains(['"', '\\', '#']) { '\'' } else { '"' }),
         q => q,
     };
     let value = match quote {
@@ -150,7 +174,13 @@ pub struct Doc {
 
 impl Doc {
     pub fn parse(text: &str) -> Self {
-        Self { lines: text.split('\n').map(|raw| Line { var: parse_line(raw), raw: raw.into() }).collect() }
+        let (mut lines, mut rest) = (vec![], Some(text));
+        while let Some(text) = rest {
+            let end = multi_line_end(text).or_else(|| text.find('\n')).unwrap_or(text.len());
+            lines.push(Line { var: parse_line(&text[..end]), raw: text[..end].into() });
+            rest = text.get(end + 1..);
+        }
+        Self { lines }
     }
 
     pub fn text(&self) -> String {
@@ -332,6 +362,9 @@ impl EnvView {
     fn edit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.commit(cx);
         let Some(var) = self.doc.lines.get(ix).and_then(|l| l.var.clone()) else { return };
+        if var.value.contains('\n') {
+            return window.push_notification(format!("{} tient sur plusieurs lignes : modifiez-la dans l'éditeur.", var.key), cx);
+        }
         let masked = is_secret(&var.key) && !self.revealed.contains(&ix);
         let input = cx.new(|cx| InputState::new(window, cx).masked(masked).default_value(var.value));
         input.update(cx, |i, cx| i.focus(window, cx));
@@ -476,7 +509,7 @@ impl EnvView {
                     .hover(|d| d.bg(fg.opacity(0.05)))
                     .map(|d| match () {
                         _ if var.value.is_empty() => d.text_color(muted).child("(vide)"),
-                        _ if shown => d.child(var.value.clone()),
+                        _ if shown => d.child(var.value.replace('\n', " ⏎ ")),
                         _ => d.text_color(muted).child("••••••"),
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.edit(ix, window, cx))),
@@ -744,6 +777,27 @@ mod tests {
         let mut doc = Doc::parse("A=1");
         doc.add("B", "2");
         assert_eq!(doc.text(), "A=1\nB=2");
+    }
+
+    #[test]
+    fn a_value_over_several_lines_is_one_variable() {
+        let text = "A=1\nKEY=\"-----BEGIN-----\nMIIEabc==\n-----END-----\" # clé\nB='x\ny'\nC=\"jamais fermé\n";
+        let mut doc = Doc::parse(text);
+        assert_eq!(doc.text(), text);
+        assert_eq!(doc.vars().map(|(_, v)| v.key.as_str()).collect::<Vec<_>>(), ["A", "KEY", "B", "C"]);
+        assert_eq!(doc.get("KEY").unwrap().value, "-----BEGIN-----\nMIIEabc==\n-----END-----");
+        doc.remove(1);
+        assert_eq!(doc.text(), "A=1\nB='x\ny'\nC=\"jamais fermé\n", "the whole key is gone");
+    }
+
+    #[test]
+    fn values_are_quoted_so_that_dotenv_reads_them_back() {
+        for (value, line) in [("p@ss#word", "A='p@ss#word'"), ("{\"a\": 2}", "A='{\"a\": 2}'"), ("C:\\new dir", "A='C:\\new dir'"), ("l'eau vive", "A=\"l'eau vive\""), ("simple", "A=simple")] {
+            let mut doc = Doc::parse("A=1");
+            doc.set(0, value.into());
+            assert_eq!(doc.text(), line);
+            assert_eq!(Doc::parse(line).get("A").unwrap().value, value);
+        }
     }
 
     #[test]

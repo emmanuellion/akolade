@@ -279,6 +279,21 @@ impl HttpView {
         (self.root, self.current) = (root, None);
     }
 
+    /// The saved requests as the file has them now (a `git pull` may have added some), before
+    /// it is written again. The one being edited is followed; gone or changed there, it is a new one.
+    fn follow_disk(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        match load_saved(&root) {
+            Ok(saved) if saved != self.saved => {
+                let current = self.current.and_then(|i| self.saved.get(i));
+                self.current = current.and_then(|c| saved.iter().position(|s| s == c));
+                (self.saved, self.load_error) = (saved, None);
+            }
+            Ok(_) => self.load_error = None,
+            Err(e) => self.load_error = Some(e),
+        }
+    }
+
     /// The request as typed now, as it would be saved (secret header values left out).
     fn draft(&self, cx: &gpui::App) -> Saved {
         let method = METHODS[self.method].to_string();
@@ -347,6 +362,7 @@ impl HttpView {
         if draft.url.is_empty() {
             return window.push_notification("Entrez une adresse avant d'enregistrer.", cx);
         }
+        self.follow_disk();
         let hidden = self.headers.read(cx).value().lines().map(str::trim).any(|l| without_secret(l) != l) || draft.url != self.url.read(cx).value().trim() || draft.body != self.body.read(cx).value().as_str();
         let before = (self.saved.clone(), self.current);
         match self.current.filter(|i| *i < self.saved.len()) {
@@ -367,13 +383,16 @@ impl HttpView {
     }
 
     fn delete(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.saved.get(ix).map(|r| r.name.clone()) else { return };
+        let Some(picked) = self.saved.get(ix).cloned() else { return };
+        let name = picked.name.clone();
         let answer = window.prompt(PromptLevel::Warning, &format!("Supprimer « {name} » ?"), Some("Elle est retirée de .akolade/http.json."), &["Supprimer", "Annuler"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
+                this.follow_disk();
+                let Some(ix) = this.saved.iter().position(|r| *r == picked) else { return cx.notify() };
                 let before = (this.saved.clone(), this.current);
                 this.saved.remove(ix);
                 this.current = match this.current {

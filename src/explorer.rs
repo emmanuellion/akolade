@@ -46,8 +46,8 @@ pub struct Explorer {
 
 /// One folder's entries, not its sub-folders': folders first, then
 /// case-insensitive names, hidden files and ignored folders skipped (see
-/// `ScanOptions`), at most `MAX_ENTRIES`.
-fn list(root: &Path, dir: &Path, depth: usize, options: &ScanOptions) -> Vec<Entry> {
+/// `ScanOptions`), at most `max`.
+fn list(root: &Path, dir: &Path, depth: usize, options: &ScanOptions, max: usize) -> Vec<Entry> {
     let Ok(rd) = fs::read_dir(root.join(dir)) else { return vec![] };
     let mut items: Vec<(bool, String, PathBuf)> = rd
         .flatten()
@@ -58,21 +58,38 @@ fn list(root: &Path, dir: &Path, depth: usize, options: &ScanOptions) -> Vec<Ent
         .filter(|(is_file, name, _)| (options.show_hidden || !name.starts_with('.')) && (*is_file || !options.ignored.contains(name)))
         .collect();
     items.sort(); // folders first, then case-insensitive name
-    items.truncate(MAX_ENTRIES);
+    items.truncate(max);
     items.into_iter().filter_map(|(is_file, _, p)| Some(Entry { rel: p.strip_prefix(root).ok()?.to_path_buf(), is_dir: !is_file, depth })).collect()
 }
 
 /// The whole tree, shallow entries first (a huge folder such as .venv cannot
-/// push the project's own files out), at most `MAX_ENTRIES`. For search.
+/// push the project's own files out), at most `MAX_ENTRIES`.
 pub fn scan(root: &Path, options: &ScanOptions) -> Vec<Entry> {
+    scan_up_to(root, options, MAX_ENTRIES)
+}
+
+/// The whole tree, however big: for search, where a missing file is a wrong answer.
+pub fn scan_all(root: &Path, options: &ScanOptions) -> Vec<Entry> {
+    scan_up_to(root, options, usize::MAX)
+}
+
+fn scan_up_to(root: &Path, options: &ScanOptions, max: usize) -> Vec<Entry> {
     let mut out = vec![];
     let mut folders = VecDeque::from([(PathBuf::new(), 0)]);
+    // A linked folder is followed once, and never back to the project or above: no endless loop.
+    let top = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut linked = HashSet::new();
+    let mut follow = |rel: &Path| {
+        let path = root.join(rel);
+        let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        !is_link || fs::canonicalize(&path).is_ok_and(|to| !top.starts_with(&to) && linked.insert(to))
+    };
     while let Some((dir, depth)) = folders.pop_front() {
-        for e in list(root, &dir, depth, options) {
-            if out.len() >= MAX_ENTRIES {
+        for e in list(root, &dir, depth, options, max) {
+            if out.len() >= max {
                 return out;
             }
-            if e.is_dir {
+            if e.is_dir && follow(&e.rel) {
                 folders.push_back((e.rel.clone(), depth + 1));
             }
             out.push(e);
@@ -85,7 +102,7 @@ impl Explorer {
     /// Reads `root` again, keeping the open folders open.
     pub fn load(&mut self, root: &Path, options: &ScanOptions) {
         (self.root, self.options) = (root.to_path_buf(), options.clone());
-        self.entries = list(root, Path::new(""), 0, options);
+        self.entries = list(root, Path::new(""), 0, options, MAX_ENTRIES);
         self.truncated = self.entries.len() >= MAX_ENTRIES;
         // Parents first: each open folder inserts its content under itself.
         let mut open: Vec<PathBuf> = self.expanded.iter().cloned().collect();
@@ -103,7 +120,7 @@ impl Explorer {
         if self.entries.get(ix + 1).is_some_and(|next| next.depth == depth) {
             return;
         }
-        let content = list(&self.root, rel, depth, &self.options);
+        let content = list(&self.root, rel, depth, &self.options, MAX_ENTRIES);
         self.truncated |= content.len() >= MAX_ENTRIES;
         self.entries.splice(ix + 1..ix + 1, content);
     }
@@ -316,6 +333,11 @@ mod tests {
         ex.load(&root, &ScanOptions::default());
         assert_eq!(ex.entries.len(), MAX_ENTRIES);
         assert!(ex.truncated());
+        // Search reads them all, and a link back to the project does not loop.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("boucle")).unwrap();
+        let files = scan_all(&root, &ScanOptions::default()).iter().filter(|e| !e.is_dir).count();
+        assert_eq!(files, MAX_ENTRIES + 10);
         fs::remove_dir_all(root).unwrap();
     }
 }

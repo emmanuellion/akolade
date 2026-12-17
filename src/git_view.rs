@@ -50,6 +50,8 @@ enum State {
     Loading,
     NoFolder,
     NotARepo,
+    /// Git refused: what it said.
+    Failed(String),
     Ready(Snapshot),
 }
 
@@ -189,7 +191,11 @@ impl GitView {
             let Some(root) = git::toplevel(&root) else {
                 return (State::NotARepo, None, None, None);
             };
-            let status = git::status(&root).unwrap_or_default();
+            // Never shown as "nothing changed".
+            let status = match git::status(&root) {
+                Ok(status) => status,
+                Err(e) => return (State::Failed(e), None, Some(root), None),
+            };
             let diff = selected.as_ref().map(|s| diff_of(&root, &status, s));
             // None: not UTF-8 text (binary), or unreadable.
             let conflict = match &selected {
@@ -1247,6 +1253,27 @@ impl Render for GitView {
                     this.run("init", Some("Dépôt Git créé."), |root| git::git(root, &["init", "-q"]), window, cx);
                 }));
                 return self.render_empty("Pas encore de dépôt Git", "Ce dossier n'est pas suivi par Git. Créez un dépôt pour suivre l'historique de vos fichiers.", Some(init.into_any_element()), cx);
+            }
+            State::Failed(what) => {
+                // Open on a subfolder: trusting it says nothing of the repository above.
+                let trust = self.top.clone().filter(|top| git::paused(top).is_some()).map(|top| {
+                    button("git-trust-top").primary().small().label("Faire confiance au dépôt…").on_click(cx.listener(move |_, _, window, cx| {
+                        let top = top.clone();
+                        let detail = format!("{}\n\nSes hooks, ses filtres et le code de tout le dépôt pourront s'exécuter. N'acceptez que si vous faites confiance à ce projet.", top.display());
+                        let answer = window.prompt(gpui::PromptLevel::Warning, "Faire confiance à tout le dépôt ?", Some(&detail), &["Faire confiance", "Annuler"], cx);
+                        cx.spawn(async move |this, cx| {
+                            if answer.await == Ok(0) {
+                                let _ = this.update(cx, |this, cx| {
+                                    crate::settings::AppSettings::update(cx, |s| s.trusted_folders.push(top));
+                                    this.loading = false;
+                                    this.refresh(cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    })).into_any_element()
+                });
+                return self.render_empty("Git n'a pas pu lire ce dépôt", &what.clone(), trust, cx);
             }
             State::Ready(s) => s.clone(),
         };

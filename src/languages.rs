@@ -169,7 +169,7 @@ pub static LANGUAGES: &[Language] = &[
         globals: &["self None True False print len range str int dict list set tuple isinstance enumerate zip open super sorted map filter sum min max any all abs type float bool object Exception ValueError TypeError KeyError __name__ __init__ not and or is in"],
         members: &["append items get keys values join split strip format replace startswith endswith lower upper extend pop update read write close sort index count add remove insert copy encode decode"],
         declarers: &[("def", Decl::Function), ("class", Decl::Class), ("import", Decl::Module)],
-        run: Some("python3 {file}"), color: 0x4b8bbe, icon: "icons/files/python.svg", server: npm("basedpyright-langserver", "python", "npm install --prefix {dir} basedpyright"), ..HASH_COMMENTS
+        run: Some(if cfg!(windows) { "python {file}" } else { "python3 {file}" }), color: 0x4b8bbe, icon: "icons/files/python.svg", server: npm("basedpyright-langserver", "python", "npm install --prefix {dir} basedpyright"), ..HASH_COMMENTS
     },
     // Java 11+ runs a single source file directly.
     Language {
@@ -185,7 +185,7 @@ pub static LANGUAGES: &[Language] = &[
         statements: &["return if int void char else for struct static const while include define unsigned break case sizeof switch typedef enum long double float default continue do goto extern union volatile signed short"],
         globals: &["NULL printf malloc free size_t strlen memcpy memset scanf fprintf stderr stdout fopen fclose exit uint8_t uint32_t int64_t bool true false EOF"],
         declarers: &[("struct", Decl::Type), ("enum", Decl::Type), ("union", Decl::Type), ("define", Decl::Variable)],
-        run: Some("cc {file} -o {out} && {out}"), color: 0x7986cb, icon: "icons/files/c.svg", server: native("clangd", "c", Some("xcode-select --install")), ..C_LIKE
+        run: Some(if cfg!(windows) { "gcc {file} -o {out} && {out}" } else { "cc {file} -o {out} && {out}" }), color: 0x7986cb, icon: "icons/files/c.svg", server: native("clangd", "c", Some("xcode-select --install")), ..C_LIKE
     },
     Language {
         name: "C++", highlight: "cpp", extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
@@ -193,7 +193,7 @@ pub static LANGUAGES: &[Language] = &[
         globals: &["std cout cin endl string vector map unordered_map shared_ptr unique_ptr make_shared make_unique nullptr true false size_t this printf move"],
         members: &["push_back size begin end empty clear insert erase find at front back emplace_back first second c_str length substr get reset"],
         declarers: &[("class", Decl::Class), ("struct", Decl::Type), ("enum", Decl::Type), ("namespace", Decl::Module), ("using", Decl::Type), ("define", Decl::Variable)],
-        run: Some("c++ -std=c++20 {file} -o {out} && {out}"), color: 0x4c8fd6, icon: "icons/files/cpp.svg", server: native("clangd", "cpp", Some("xcode-select --install")), ..C_LIKE
+        run: Some(if cfg!(windows) { "g++ -std=c++20 {file} -o {out} && {out}" } else { "c++ -std=c++20 {file} -o {out} && {out}" }), color: 0x4c8fd6, icon: "icons/files/cpp.svg", server: native("clangd", "cpp", Some("xcode-select --install")), ..C_LIKE
     },
     Language {
         name: "C#", highlight: "csharp", extensions: &["cs"],

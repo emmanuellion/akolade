@@ -723,7 +723,7 @@ fn run(dir: &Path, program: &Path, args: &[&str], envs: &[(&str, PathBuf)]) -> R
 }
 
 /// A program of a venv: in `bin/` on macOS and Linux, in `Scripts\` on Windows.
-fn venv_program(venv: &Path, name: &str, windows: bool) -> Option<PathBuf> {
+pub(super) fn venv_program(venv: &Path, name: &str, windows: bool) -> Option<PathBuf> {
     crate::platform::executable_in(&venv.join(if windows { "Scripts" } else { "bin" }), name)
 }
 

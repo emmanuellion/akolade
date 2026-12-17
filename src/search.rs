@@ -185,7 +185,7 @@ pub fn search(root: &Path, options: &ScanOptions, query: &Query, cancel: &Atomic
     if matches!(query, Query::Text { needle, .. } if needle.is_empty()) {
         return (vec![], false);
     }
-    let entries = explorer::scan(root, options);
+    let entries = explorer::scan_all(root, options);
     let mut out = vec![];
     let mut total = 0;
     for e in entries.iter().filter(|e| !e.is_dir) {

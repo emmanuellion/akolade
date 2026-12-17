@@ -107,7 +107,7 @@ Les sessions Directes d'un même dossier partagent l'état de Git : leurs consig
 
 Les sessions Isolées travaillent dans `app_dir()/worktrees/<projet>/<session>`, sur la branche `session/<session>` créée depuis la branche courante de l'utilisateur (les sessions créées en 0.2 gardent leur `akolade/<session>`). `<projet>` est le nom du dossier suivi d'un court hachage de son chemin, pour que deux projets homonymes ne se mélangent pas.
 
-À la fermeture d'une session, son worktree est retiré mais **sa branche est gardée** : son travail n'est jamais perdu. Au lancement d'Akolade, tout dossier de `worktrees/` sans session enregistrée est un orphelin. Il est retiré avec `git worktree remove --force`, ou supprimé puis `git worktree prune` si le projet n'existe plus.
+À la fermeture d'une session, son worktree est retiré mais **sa branche est gardée** : son travail n'est jamais perdu. Au lancement d'Akolade, tout dossier de `worktrees/` sans session enregistrée est un orphelin. Il est retiré avec `git worktree remove --force`. Dans les deux cas, son travail non commité est d'abord commité sur sa branche ; si c'est impossible (verrou Git resté là, rebase interrompu, projet introuvable), le dossier reste et les Échanges disent où.
 
 ### 2.4 Coordinateur
 
@@ -229,7 +229,9 @@ Deux sessions Isolées sur `calc` et une Directe sur `meteo`, dans la même vue.
 Quittez Akolade et relancez-le, puis rouvrez le Multiplexeur :
 - les sessions reviennent en pause, avec leur conversation, leurs messages et leurs baux ;
 - « Reprendre » relance une session sur la même conversation ;
-- un dossier de `worktrees/` qui n'appartient plus à aucune session est retiré, et son travail non commité est gardé sur sa branche.
+- un dossier de `worktrees/` qui n'appartient plus à aucune session est retiré, et son travail non commité est gardé sur sa branche (sinon le dossier reste) ;
+- un fichier modifié pendant une réintégration, dans le projet ou dans la copie, n'est pas écrasé ;
+- une fusion interrompue est défaite avant la suivante, et des tests qui ne finissent pas sont arrêtés après 30 minutes.
 
 ## 5. Mesures
 

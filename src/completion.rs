@@ -497,6 +497,14 @@ pub fn workspace_edits(answer: &Value) -> Vec<(PathBuf, Vec<Edit>)> {
     out
 }
 
+/// The edits of a rename of `old` are for this very text: each replaces that name (whatever
+/// its case and dashes: `MyCard` is `my-card` in a template) or only inserts.
+pub fn edits_fit(text: &str, edits: &[Edit], old: &str) -> bool {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let old = plain(old);
+    edits.iter().filter(|e| e.start != e.end).all(|e| text.get(lsp::offset_at(text, e.start)..lsp::offset_at(text, e.end)).is_some_and(|t| plain(t).contains(&old)))
+}
+
 /// The text with the edits applied (they never overlap). Built forward, by start
 /// then array order: edits at the same start land in their order (LSP).
 pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
@@ -662,6 +670,15 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn a_rename_meant_for_an_older_text_is_seen() {
+        let edits = [Edit { start: (0, 4), end: (0, 7), text: "bar".into() }];
+        assert!(edits_fit("def foo():\n", &edits, "foo"));
+        assert!(!edits_fit("# a line git just added\ndef foo():\n", &edits, "foo"));
+        let tag = [Edit { start: (0, 1), end: (0, 8), text: "my-box".into() }, Edit { start: (0, 0), end: (0, 0), text: "x".into() }];
+        assert!(edits_fit("<my-card/>", &tag, "MyCard"));
+    }
     use crate::languages::{PLAIN, for_path};
 
     fn words(src: &str, ext: &str) -> Vec<(String, &'static str)> {

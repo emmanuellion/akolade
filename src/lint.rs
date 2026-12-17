@@ -131,8 +131,8 @@ fn program(l: &Linter, root: &Path, trusted: bool) -> Option<PathBuf> {
         // `cargo clippy` needs both cargo and its clippy component.
         return lsp::find_program(l.program).and_then(|_| lsp::find_program("cargo"));
     }
-    let local = root.join("node_modules/.bin").join(l.program);
-    if trusted && local.is_file() { Some(local) } else { lsp::find_program(l.program) }
+    let local = || crate::platform::executable_in(&root.join("node_modules/.bin"), l.program);
+    trusted.then(local).flatten().or_else(|| lsp::find_program(l.program))
 }
 
 /// Runs a linter (blocking: in the background). Problems per file; a linter
@@ -353,6 +353,21 @@ pub fn parse_clippy(out: &str, _: &Path, root: &Path) -> HashMap<PathBuf, Vec<Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_projects_own_linter_is_one_the_system_can_start() {
+        let root = std::env::temp_dir().join(format!("akolade-lint-local-{}", std::process::id()));
+        let bin = root.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // As npm makes them: a shell script, and a .cmd for Windows.
+        for f in ["eslint", "eslint.cmd"] {
+            std::fs::write(bin.join(f), "").unwrap();
+        }
+        let eslint = LINTERS.iter().find(|l| l.id == "eslint").unwrap();
+        assert_eq!(program(eslint, &root, true), Some(bin.join(if cfg!(windows) { "eslint.cmd" } else { "eslint" })));
+        assert_ne!(program(eslint, &root, false).and_then(|p| p.parent().map(Path::to_path_buf)), Some(bin), "not in a folder not trusted");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn one(map: HashMap<PathBuf, Vec<Problem>>) -> Vec<Problem> {
         map.into_values().next().unwrap_or_default()

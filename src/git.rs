@@ -453,7 +453,8 @@ pub fn line_changes(file: &Path, text: &str) -> Vec<(std::ops::Range<usize>, Lin
         return vec![];
     }
     let (a, b) = (tmp.join("a"), tmp.join("b"));
-    let ok = std::fs::write(&a, head).and_then(|_| std::fs::write(&b, text)).is_ok();
+    // Edited with `\n` whatever the file has.
+    let ok = std::fs::write(&a, head.replace("\r\n", "\n")).and_then(|_| std::fs::write(&b, text.replace("\r\n", "\n"))).is_ok();
     // `--no-index` exits 1 when the files differ: its output is what matters.
     let out = ok.then(|| crate::platform::command("git").args(["diff", "--no-index", "--no-ext-diff", "--no-color", "-U0", "--"]).arg(&a).arg(&b).stdin(Stdio::null()).output().ok()).flatten();
     let _ = std::fs::remove_dir_all(&tmp);

@@ -164,8 +164,9 @@ pub struct Client {
     /// Set once stopped: a late `publishDiagnostics` must not undo `clear_origin`.
     /// A lock, not an atomic: the reader checks and writes under it.
     stopped: Arc<Mutex<bool>>,
-    /// Its last diagnostics per file uri, as it sent them: quick fixes are asked with them.
-    diagnostics: Arc<Mutex<HashMap<String, Value>>>,
+    /// Its last diagnostics per file, as it sent them: quick fixes are asked with them. By path:
+    /// servers write a uri their own way (`file:///c%3A/…`).
+    diagnostics: Arc<Mutex<HashMap<PathBuf, Value>>>,
     child: Mutex<Child>,
 }
 
@@ -213,7 +214,7 @@ impl Client {
         let alive = Arc::new(AtomicBool::new(true));
         let incremental = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(Mutex::new(false));
-        let diagnostics: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
+        let diagnostics: Arc<Mutex<HashMap<PathBuf, Value>>> = Arc::default();
 
         let root_uri = uri(root);
         let init = json!({
@@ -280,8 +281,8 @@ impl Client {
                         }
                     }
                     (None, Some("textDocument/publishDiagnostics")) => {
-                        if let Some(uri) = msg["params"]["uri"].as_str() {
-                            raw.lock().unwrap().insert(uri.to_string(), msg["params"]["diagnostics"].clone());
+                        if let Some(path) = msg["params"]["uri"].as_str().and_then(problems::path_of_uri) {
+                            raw.lock().unwrap().insert(path, msg["params"]["diagnostics"].clone());
                         }
                         let halted = halted.lock().unwrap();
                         if let Some((path, list)) = problems::from_lsp(&msg["params"], origin).filter(|_| !*halted) {
@@ -407,7 +408,7 @@ impl Client {
     pub fn code_actions(&self, path: &Path, line: usize, character: usize) -> oneshot::Receiver<Value> {
         let uri = uri(path);
         let on_line = |d: &&Value| (d["range"]["start"]["line"].as_u64().unwrap_or(0)..=d["range"]["end"]["line"].as_u64().unwrap_or(0)).contains(&(line as u64));
-        let diagnostics: Vec<Value> = self.diagnostics.lock().unwrap().get(&uri).and_then(Value::as_array).into_iter().flatten().filter(on_line).cloned().collect();
+        let diagnostics: Vec<Value> = self.diagnostics.lock().unwrap().get(path).and_then(Value::as_array).into_iter().flatten().filter(on_line).cloned().collect();
         let at = json!({ "line": line, "character": character });
         self.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri }, "range": { "start": at, "end": at }, "context": { "diagnostics": diagnostics } }))
     }

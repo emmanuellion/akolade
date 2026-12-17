@@ -130,6 +130,8 @@ struct Buffer {
     /// Modification time of the file when last read or written: saving over a
     /// file changed meanwhile (git checkout, formatter…) needs a confirmation.
     disk_mtime: Option<SystemTime>,
+    /// The file's lines end in `\r\n`: edited with `\n`, written back as they were.
+    crlf: bool,
     /// Markdown only: source, live preview, or both.
     md_mode: MdMode,
     /// Its text is being replaced by the file's (see `reload_from_disk`): that change is not an edit.
@@ -311,6 +313,21 @@ fn confirm(armed: &mut Option<Discard>, target: Discard) -> bool {
         *armed = Some(target);
         false
     }
+}
+
+/// Bigger files are not opened: reading and wrapping them would freeze the window.
+const MAX_OPEN: u64 = 100 * 1024 * 1024;
+
+/// A file's text as edited: `\r\n` endings (all of them) become `\n`; true if so.
+/// Mixed endings stay as they are.
+fn from_disk(text: String) -> (String, bool) {
+    let n = text.matches('\n').count();
+    if n > 0 && text.matches("\r\n").count() == n { (text.replace("\r\n", "\n"), true) } else { (text, false) }
+}
+
+/// An edited text as its file has it (`crlf`: see `from_disk`).
+fn to_disk(text: &str, crlf: bool) -> String {
+    if crlf { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text.to_string() }
 }
 
 /// Writes through a temporary file then a rename: a failed write (disk full…)
@@ -505,14 +522,25 @@ fn pretty_json(src: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Windows PowerShell has no `&&`, and takes a quoted path alone for a text: `a && {out}` →
+/// `a; if ($?) { & {out} }`.
+fn powershell_chain(cmd: &str) -> String {
+    let call = |part: &str| if part.starts_with("{out}") { format!("& {part}") } else { part.to_string() };
+    let mut parts = cmd.rsplit(" && ").map(|p| call(p.trim()));
+    let last = parts.next().unwrap_or_default();
+    parts.fold(last, |then, part| format!("{part}; if ($?) {{ {then} }}"))
+}
+
 /// `{file}` → the quoted file, `{out}` → a temp path for compiled binaries,
 /// preceded by the project's variables. They are typed with the command, in
 /// plain sight, never given to the shell at startup (where `ZDOTDIR`,
 /// `BASH_ENV`… would run the project's code as soon as the terminal opens).
 fn expand_run(cmd: &str, file: &Path, env: &HashMap<String, String>) -> String {
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    let out = std::env::temp_dir().join(format!("akolade-{stem}"));
-    let cmd = cmd.replace("{file}", &shell_quote(&file.to_string_lossy())).replace("{out}", &shell_quote(&out.to_string_lossy()));
+    let out = std::env::temp_dir().join(format!("akolade-{stem}")).to_string_lossy().into_owned();
+    let cmd = if cfg!(windows) { powershell_chain(cmd) } else { cmd.to_string() };
+    let exe = if cfg!(windows) { format!("{out}.exe") } else { out.clone() };
+    let cmd = cmd.replace("{file}", &shell_quote(&file.to_string_lossy())).replace("{out}.jar", &shell_quote(&format!("{out}.jar"))).replace("{out}", &shell_quote(&exe));
     let is_name = |k: &str| k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let mut vars: Vec<String> = env.iter().filter(|(k, _)| is_name(k)).map(|(k, v)| format!("{k}={}", shell_quote(v))).collect();
     if vars.is_empty() {
@@ -800,7 +828,7 @@ impl Workspace {
                         continue;
                     }
                     let text = editor.read(cx).value().to_string();
-                    if write_file(&path, &text).is_ok() {
+                    if write_file(&path, &to_disk(&text, b.crlf)).is_ok() {
                         b.dirty = false;
                         b.disk_mtime = modified(&path);
                         saved.push((path, b.lang, text));
@@ -1202,7 +1230,7 @@ impl Workspace {
                 if files.is_empty() {
                     return window.push_notification(format!("Le plugin ne sait pas renommer « {old} » ici."), cx);
                 }
-                match this.apply_workspace_edit(&files, &sent, &client, window, cx) {
+                match this.apply_workspace_edit(&files, Some(&old), &sent, &client, window, cx) {
                     Err(refused) => window.push_notification(Notification::error(format!("Renommage annulé, rien n'a changé : {}. Réessayez.", refused.join(", "))), cx),
                     Ok((count, failed)) => {
                         let note = format!("« {old} » → « {new} » : {count} modification{} dans {} fichier{}.", if count > 1 { "s" } else { "" }, files.len(), if files.len() > 1 { "s" } else { "" });
@@ -1263,7 +1291,7 @@ impl Workspace {
                 if files.is_empty() {
                     return window.push_notification(format!("« {title} » : le plugin n'a rien modifié."), cx);
                 }
-                match this.apply_workspace_edit(&files, &sent, &client, window, cx) {
+                match this.apply_workspace_edit(&files, None, &sent, &client, window, cx) {
                     Err(refused) => window.push_notification(Notification::error(format!("Correction annulée, rien n'a changé : {}. Réessayez.", refused.join(", "))), cx),
                     Ok((_, failed)) if !failed.is_empty() => window.push_notification(Notification::error(format!("« {title} » : impossible d'écrire {}", failed.join(", "))), cx),
                     Ok(_) => {}
@@ -1294,17 +1322,18 @@ impl Workspace {
     /// A language server's edits (rename, quick fix), in every file or none: a tab
     /// typed in during the wait (its sync would hide the change) or a file changed
     /// elsewhere refuses them all (Err: which ones). Ok: edits made, files not written.
-    fn apply_workspace_edit(&mut self, files: &[(PathBuf, Vec<completion::Edit>)], sent: &HashMap<PathBuf, String>, client: &lsp::Client, window: &mut Window, cx: &mut Context<Self>) -> Result<(usize, Vec<String>), Vec<String>> {
+    /// `old`: the name replaced, for a rename.
+    fn apply_workspace_edit(&mut self, files: &[(PathBuf, Vec<completion::Edit>)], old: Option<&str>, sent: &HashMap<PathBuf, String>, client: &lsp::Client, window: &mut Window, cx: &mut Context<Self>) -> Result<(usize, Vec<String>), Vec<String>> {
         // All files checked first: edits in some and not others would break the code.
         let (mut plan, mut refused) = (vec![], vec![]);
         for (file, edits) in files {
             // An open tab changes like typed (⌘Z undoes it, ⌘S saves); other files are written.
             let buffer = self.buffers.iter().find(|b| b.path.as_ref() == Some(file));
             let editor = buffer.and_then(Buffer::editor).cloned();
-            let src = match &editor {
-                Some(editor) => editor.read(cx).value().to_string(),
+            let (src, crlf) = match &editor {
+                Some(editor) => (editor.read(cx).value().to_string(), false),
                 None => match fs::read_to_string(file) {
-                    Ok(src) => src,
+                    Ok(src) => from_disk(src),
                     Err(_) => {
                         refused.push(format!("{} (illisible)", file.display()));
                         continue;
@@ -1317,23 +1346,24 @@ impl Workspace {
                 // (then an unsaved tab differs from what it read).
                 None => client.synced_text(file).map_or(buffer.is_some_and(|b| b.dirty), |t| t != src),
             };
-            if stale {
+            // A file it read long ago may have changed since, without it knowing.
+            if stale || old.is_some_and(|old| !completion::edits_fit(&src, edits, old)) {
                 refused.push(format!("{} (modifié entre-temps)", file.display()));
                 continue;
             }
-            plan.push((file, src, editor, edits));
+            plan.push((file, src, crlf, editor, edits));
         }
         if !refused.is_empty() {
             return Err(refused);
         }
         let (mut count, mut failed) = (0, vec![]);
-        for (file, src, editor, edits) in plan {
+        for (file, src, crlf, editor, edits) in plan {
             count += edits.len();
             let text = completion::apply_edits(&src, edits);
             match editor {
                 Some(editor) => editor.update(cx, |e, cx| e.replace_text_in_range(Some(0..src.encode_utf16().count()), &text, window, cx)),
                 None => {
-                    if write_file(file, &text).is_err() {
+                    if write_file(file, &to_disk(&text, crlf)).is_err() {
                         failed.push(file.display().to_string());
                     }
                 }
@@ -1569,7 +1599,7 @@ impl Workspace {
 
     /// The status bar's "Mode restreint": what it pauses, and the way out.
     pub fn trust_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let what = "Ce dossier est en mode restreint : son propre code ne s'exécute pas tout seul.\n\nEn pause : ESLint et Clippy (ils exécutent la configuration et les scripts du projet), Git si le dépôt configure des commandes (hooks, filtres, fsmonitor), les serveurs de langage qui exécutent le projet (Rust, Java, Kotlin, Elixir, Ruby, GraphQL). Claude Code, les tests, les scripts et Prettier vous demandent avant de démarrer.".to_string();
+        let what = "Ce dossier est en mode restreint : son propre code ne s'exécute pas tout seul.\n\nEn pause : ESLint et Clippy (ils exécutent la configuration et les scripts du projet), Git si le dépôt configure des commandes (hooks, filtres, fsmonitor), les serveurs de langage qui exécutent le projet (Rust, Java, Kotlin, C#, Swift, Zig, Elixir, Ruby, Svelte, Vue, GraphQL, Terraform). Claude Code, les tests, les scripts et Prettier vous demandent avant de démarrer.".to_string();
         self.ask_trust(what, |_, _, _| {}, window, cx);
     }
 
@@ -1580,6 +1610,8 @@ impl Workspace {
             let Some(mtime) = modified(&path).filter(|m| Some(*m) != b.disk_mtime) else { continue };
             let Ok(text) = fs::read_to_string(&path) else { continue };
             b.disk_mtime = Some(mtime);
+            let (text, crlf) = from_disk(text);
+            b.crlf = crlf;
             if text != editor.read(cx).value().as_str() {
                 b.reloading = true;
                 editor.update(cx, |e, cx| e.set_value(text, window, cx));
@@ -1589,7 +1621,7 @@ impl Workspace {
 
     /// A tab that is not a file (settings, plugins).
     fn open_page(&mut self, title: &str, view: View, _sub: Option<Subscription>, window: &mut Window, cx: &mut Context<Self>) {
-        self.buffers.push(Buffer { path: None, title: title.into(), lang: &languages::PLAIN, view, dirty: false, disk_mtime: None, md_mode: MdMode::Split, reloading: false, _sub });
+        self.buffers.push(Buffer { path: None, title: title.into(), lang: &languages::PLAIN, view, dirty: false, disk_mtime: None, crlf: false, md_mode: MdMode::Split, reloading: false, _sub });
         self.activate(self.buffers.len() - 1, window, cx);
     }
 
@@ -1619,7 +1651,14 @@ impl Workspace {
         window.push_notification(Notification::info(format!("{doing} du plugin {name}…")).id1::<PluginJob>(id).autohide(false), cx);
         // Through the user's shell, interactive and login like the terminal: a
         // Finder-launched app has a bare PATH, without npm or brew.
-        let job = cx.background_executor().spawn(async move { crate::platform::shell_command(&command).stdin(Stdio::null()).output() });
+        // One npm at a time: two at once each write the folder's package.json from what they read
+        // first, and the next install removes the plugin the last one forgot.
+        static NPM: std::sync::LazyLock<futures::lock::Mutex<()>> = std::sync::LazyLock::new(Default::default);
+        let npm = command.starts_with("npm ");
+        let job = cx.background_executor().spawn(async move {
+            let _turn = if npm { Some(NPM.lock().await) } else { None };
+            crate::platform::shell_command(&command).stdin(Stdio::null()).output()
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |ws, window, cx| {
@@ -1698,17 +1737,18 @@ impl Workspace {
         }
         let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let lang = languages::for_path(&path);
-        let (view, _sub) = if image_view::is_image(&path) {
+        // Read before the text: a write in between is then seen as a change.
+        let disk_mtime = modified(&path);
+        let (view, _sub, crlf) = if image_view::is_image(&path) {
             let viewer = cx.new(|cx| ImageViewer::new(path.clone(), cx));
             let sub = cx.subscribe_in(&viewer, window, |this, viewer, ev: &ImageViewerEvent, window, cx| match ev {
                 ImageViewerEvent::ShowSource => this.show_source(viewer, window, cx),
             });
-            (View::Image(viewer), sub)
+            (View::Image(viewer), sub, false)
         } else {
-            let Some((editor, sub)) = self.load_text(&path, lang, window, cx) else { return };
-            (View::Text(editor), sub)
+            let Some((editor, sub, crlf)) = self.load_text(&path, lang, window, cx) else { return };
+            (View::Text(editor), sub, crlf)
         };
-        let disk_mtime = modified(&path);
         let md_mode = MdMode::from_setting(&AppSettings::get(cx).markdown_mode);
         if let View::Text(editor) = &view {
             set_diagnostics(editor, &self.servers.problems.of(&path), cx);
@@ -1718,19 +1758,26 @@ impl Workspace {
             }
             self.refresh_marks(editor.clone(), path.clone(), cx);
         }
-        self.buffers.push(Buffer { path: Some(path), title, lang, view, dirty: false, disk_mtime, md_mode, reloading: false, _sub: Some(_sub) });
+        self.buffers.push(Buffer { path: Some(path), title, lang, view, dirty: false, disk_mtime, crlf, md_mode, reloading: false, _sub: Some(_sub) });
         self.activate(self.buffers.len() - 1, window, cx);
     }
 
-    fn load_text(&self, path: &Path, lang: &'static Language, window: &mut Window, cx: &mut Context<Self>) -> Option<(Entity<InputState>, Subscription)> {
+    fn load_text(&self, path: &Path, lang: &'static Language, window: &mut Window, cx: &mut Context<Self>) -> Option<(Entity<InputState>, Subscription, bool)> {
+        // A pipe would be waited on forever, a huge log read whole: both freeze the window.
+        if let Some(why) = fs::metadata(path).ok().and_then(|m| if !m.is_file() { Some("ce n'est pas un fichier ordinaire") } else if m.len() > MAX_OPEN { Some("il dépasse 100 Mo") } else { None }) {
+            window.push_notification(format!("Impossible d'ouvrir {} : {why}.", path.display()), cx);
+            return None;
+        }
         match fs::read_to_string(path) {
             Ok(content) => {
+                let (content, crlf) = from_disk(content);
                 // Start the language server now: it is warm by the first `.`.
                 let enabled = lang.server.as_ref().is_some_and(|s| AppSettings::get(cx).server_enabled(s.program));
                 if let (true, Some(server), Some(client)) = (enabled, &lang.server, self.servers.client(lang, &self.project_root(Some(path)))) {
                     client.sync(path, server.language_id, &content);
                 }
-                Some(self.new_editor(lang, Some(path), content, window, cx))
+                let (editor, sub) = self.new_editor(lang, Some(path), content, window, cx);
+                Some((editor, sub, crlf))
             }
             Err(e) => {
                 window.push_notification(format!("Impossible d'ouvrir {} : {e}", path.display()), cx);
@@ -1743,10 +1790,11 @@ impl Workspace {
     fn show_source(&mut self, viewer: &Entity<ImageViewer>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.buffers.iter().position(|b| matches!(&b.view, View::Image(v) if v == viewer)) else { return };
         let (Some(path), lang) = (self.buffers[ix].path.clone(), self.buffers[ix].lang) else { return };
-        let Some((editor, sub)) = self.load_text(&path, lang, window, cx) else { return };
+        let disk_mtime = modified(&path);
+        let Some((editor, sub, crlf)) = self.load_text(&path, lang, window, cx) else { return };
         let b = &mut self.buffers[ix];
         b.view = View::Text(editor);
-        b.disk_mtime = modified(&path);
+        (b.disk_mtime, b.crlf) = (disk_mtime, crlf);
         b._sub = Some(sub);
         self.activate(ix, window, cx);
     }
@@ -1755,7 +1803,7 @@ impl Workspace {
         self.untitled += 1;
         let (editor, _sub) = self.new_editor(&languages::PLAIN, None, String::new(), window, cx);
         let title = format!("Sans titre-{}", self.untitled);
-        self.buffers.push(Buffer { path: None, title, lang: &languages::PLAIN, view: View::Text(editor), dirty: false, disk_mtime: None, md_mode: MdMode::Split, reloading: false, _sub: Some(_sub) });
+        self.buffers.push(Buffer { path: None, title, lang: &languages::PLAIN, view: View::Text(editor), dirty: false, disk_mtime: None, crlf: false, md_mode: MdMode::Split, reloading: false, _sub: Some(_sub) });
         self.activate(self.buffers.len() - 1, window, cx);
     }
 
@@ -1860,7 +1908,7 @@ impl Workspace {
             return false;
         }
         let text = editor.read(cx).value().to_string();
-        match write_file(&path, &text) {
+        match write_file(&path, &to_disk(&text, b.crlf)) {
             Ok(()) => {
                 b.dirty = false;
                 b.disk_mtime = modified(&path);
@@ -1923,7 +1971,10 @@ impl Workspace {
                 self.servers.close(old);
             }
             let path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            // As last read: what another program wrote in it since still asks before being lost.
+            let read_at = self.buffers[ix].disk_mtime;
             self.set_buffer_path(ix, path, cx);
+            self.buffers[ix].disk_mtime = read_at;
         }
         self.save_session();
     }
@@ -2057,7 +2108,13 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| match files::trash(&path) {
+            // Off the UI thread: the system's program takes its time on a big folder.
+            let done = cx.background_executor().spawn({
+                let path = path.clone();
+                async move { files::trash(&path) }
+            });
+            let done = done.await;
+            let _ = this.update_in(cx, |this, window, cx| match done {
                 Ok(()) => {
                     this.forget_files(&path);
                     // Its tabs close, except unsaved ones (⌘S would bring the file back).
@@ -3835,9 +3892,39 @@ mod tests {
     #[test]
     fn run_commands_expand_placeholders() {
         let cmd = expand_run("cc {file} -o {out} && {out}", Path::new("/p/it's main.c"), &HashMap::new());
-        let out = shell_quote(&std::env::temp_dir().join("akolade-it's main").to_string_lossy());
-        let file = if cfg!(windows) { "'/p/it''s main.c'" } else { "'/p/it'\\''s main.c'" };
-        assert_eq!(cmd, format!("cc {file} -o {out} && {out}"));
+        let out = std::env::temp_dir().join("akolade-it's main").to_string_lossy().into_owned();
+        let expected = if cfg!(windows) {
+            let out = shell_quote(&format!("{out}.exe"));
+            format!("cc '/p/it''s main.c' -o {out}; if ($?) {{ & {out} }}")
+        } else {
+            let out = shell_quote(&out);
+            format!("cc '/p/it'\\''s main.c' -o {out} && {out}")
+        };
+        assert_eq!(cmd, expected);
+        assert_eq!(powershell_chain("a && b && {out}"), "a; if ($?) { b; if ($?) { & {out} } }");
+    }
+
+    /// The terminal's own shell runs it: both steps, and nothing after a failure.
+    #[cfg(windows)]
+    #[test]
+    fn a_compiled_program_runs_in_powershell() {
+        let file = std::env::temp_dir().join("akolade-run-test.txt");
+        let exe = std::env::temp_dir().join("akolade-akolade-run-test.exe");
+        fs::copy(r"C:\Windows\System32\whoami.exe", &exe).unwrap();
+        let run = |cmd: &str| String::from_utf8_lossy(&crate::platform::shell_command(&expand_run(cmd, &file, &HashMap::new())).output().unwrap().stdout).into_owned();
+        assert!(run("cmd /c exit 0 && {out}").contains('\\'), "user\\machine");
+        assert!(run("cmd /c exit 1 && {out}").trim().is_empty());
+        fs::remove_file(exe).unwrap();
+    }
+
+    #[test]
+    fn line_endings_come_back_as_they_were() {
+        assert_eq!(from_disk("a\r\nb\r\n".into()), ("a\nb\n".into(), true));
+        assert_eq!(to_disk("a\nx\r\nb\n", true), "a\r\nx\r\nb\r\n", "a pasted text's too");
+        for mixed in ["a\r\nb\n", "a\nb", "a"] {
+            assert_eq!(from_disk(mixed.into()), (mixed.to_string(), false));
+            assert_eq!(to_disk(mixed, false), mixed);
+        }
     }
 
     #[test]

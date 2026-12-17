@@ -124,13 +124,12 @@ pub fn command(runner: Runner, root: &Path, out: &Path, failed: &[TestCase]) -> 
         Runner::Cargo => ["cargo", "test", "--no-fail-fast"].map(String::from).into(),
         Runner::Go => ["go", "test", "-json"].map(String::from).into(),
         Runner::Pytest => {
-            let venv = root.join(".venv/bin/pytest");
-            let mut argv: Vec<String> = if venv.is_file() {
+            let mut argv: Vec<String> = if let Some(venv) = super::deps::venv_program(&root.join(".venv"), "pytest", cfg!(windows)) {
                 vec![venv.display().to_string()]
             } else if crate::lsp::find_program("pytest").is_some() {
                 vec!["pytest".into()]
             } else {
-                ["python3", "-m", "pytest"].map(String::from).into()
+                [super::os("python3", "python"), "-m", "pytest"].map(String::from).into()
             };
             // xunit1: the only JUnit flavour where pytest writes file and line.
             argv.extend(["-q".into(), "-o".into(), "junit_family=xunit1".into(), format!("--junitxml={out}")]);
@@ -475,7 +474,8 @@ pub fn execute(runner: Runner, root: &Path, failed: &[TestCase], pid: &AtomicU32
     let out = std::env::temp_dir().join(format!("akolade-tests-{}-{nanos}", std::process::id()));
     let argv = command(runner, root, &out, failed);
     let start = Instant::now();
-    let mut cmd = crate::platform::command(&argv[0]);
+    // Found as the others are: on Windows `npx` is a .cmd, which its bare name does not start.
+    let mut cmd = crate::platform::command(crate::lsp::find_program(&argv[0]).unwrap_or_else(|| argv[0].clone().into()));
     cmd.args(&argv[1..]).current_dir(root).env("NO_COLOR", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = crate::platform::own_group(&mut cmd).spawn();
     let output = child.and_then(|child| {

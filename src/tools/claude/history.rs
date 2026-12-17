@@ -39,6 +39,16 @@ impl History {
         }
     }
 
+    /// Adds to the file as it is now (other sessions write it too) and returns it.
+    pub(super) fn add(usage: &Usage, turns: u32, sessions: u32) -> Self {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = Self::load();
+        all.record(&day(0), usage, turns, sessions);
+        all.save();
+        all
+    }
+
     pub fn record(&mut self, day: &str, usage: &Usage, turns: u32, sessions: u32) {
         let d = self.days.entry(day.to_string()).or_default();
         d.usage.add(usage);
