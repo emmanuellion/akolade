@@ -70,10 +70,15 @@ pub fn send(method: &str, url: &str, headers: &str, body: &str, timeout: u64) ->
 }
 
 fn run_curl(dir: &Path, method: &str, url: &str, headers: &str, body: &str, timeout: u64) -> Result<Response, String> {
+    // `-H @file`: curl would send that file's lines.
+    if let Some(line) = headers.lines().map(str::trim).find(|l| l.starts_with('@')) {
+        return Err(format!("en-tête refusé : « {line} » (curl enverrait le contenu de ce fichier)."));
+    }
     let (head, out) = (dir.join("head"), dir.join("body"));
     let mut cmd = crate::platform::command("curl");
     // At most 100 MB on the disk (2 MB of it shown): a GET on a huge file must not fill it.
-    cmd.args(["-sS", "--max-filesize", "104857600", "--max-time", &timeout.to_string(), "-X", method, "-D"]).arg(&head).arg("-o").arg(&out).args(["-w", "%{http_code} %{time_total} %{size_download}"]);
+    // `-g`: the address as typed, `[ ]` and `{ }` are no pattern. Web addresses only, not `file://`.
+    cmd.args(["-sS", "-g", "--proto", "=http,https", "--max-filesize", "104857600", "--max-time", &timeout.to_string(), "-X", method, "-D"]).arg(&head).arg("-o").arg(&out).args(["-w", "%{http_code} %{time_total} %{size_download}"]);
     for line in headers.lines().map(str::trim).filter(|l| l.contains(':')) {
         cmd.arg("-H").arg(line);
     }
@@ -653,6 +658,12 @@ impl Render for HttpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_never_names_a_file_to_send() {
+        let sent = run_curl(&std::env::temp_dir(), "GET", "http://127.0.0.1:9", "Accept: */*\n @C:\\Users\\ada\\.npmrc", "", 1);
+        assert!(sent.unwrap_err().contains("refusé"));
+    }
     use std::{
         io::{BufRead, BufReader, Read},
         net::TcpListener,

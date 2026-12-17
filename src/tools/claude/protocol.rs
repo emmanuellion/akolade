@@ -268,6 +268,10 @@ pub(super) fn details(name: &str, input: &Value, result: Option<&str>) -> Vec<(c
             })
             .collect(),
         "Bash" if result.is_none() => lines('$', input["command"].as_str().unwrap_or_default()),
-        _ => lines(' ', result.unwrap_or_default()),
+        // Nothing of its own to show: everything it was given.
+        _ => match result {
+            Some(result) => lines(' ', result),
+            None => lines(' ', &serde_json::to_string_pretty(input).unwrap_or_default()),
+        },
     }
 }

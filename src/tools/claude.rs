@@ -1237,14 +1237,35 @@ impl ClaudeSession {
         .detach();
     }
 
-    /// Undoes one file of a turn's changes, or all those not kept (`path` None).
+    /// Undoes one file of a turn's changes, or all those not kept (`path` None). Files
+    /// changed again since that turn (by you, or a later one): asked first.
     fn undo(&mut self, ix: usize, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(Item::Changes { before, files, .. }), Some(root)) = (self.items.get(ix), self.root.clone()) else { return };
+        let (Some(Item::Changes { before, after, files }), Some(root)) = (self.items.get(ix), self.root.clone()) else { return };
         let picked: Vec<(char, String)> = files.iter().filter(|f| f.kept.is_none() && path.as_ref().is_none_or(|p| *p == f.path)).map(|f| (f.status, f.path.clone())).collect();
-        let (before, session) = (before.clone(), self.session.clone());
-        let task = cx.background_executor().spawn(async move { crate::git::restore(&root, &before, &picked).map(|_| picked) });
+        let (before, after, session) = (before.clone(), after.clone(), self.session.clone());
+        let late = cx.background_executor().spawn({
+            let (root, picked) = (root.clone(), picked.clone());
+            async move {
+                let now = crate::git::snapshot(&root)?;
+                let since = crate::git::changed(&root, &after, &now)?;
+                Ok::<Vec<String>, String>(since.into_iter().map(|f| f.1).filter(|p| picked.iter().any(|f| f.1 == *p)).collect())
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let done = task.await;
+            let late = late.await;
+            if let Ok(late) = &late
+                && !late.is_empty()
+            {
+                let detail = format!("Modifié depuis ce tour : {}. Ces modifications-là seront perdues aussi.", late.join(", "));
+                let Ok(answer) = cx.update(|window, cx| window.prompt(PromptLevel::Warning, "Annuler quand même ?", Some(&detail), &["Annuler les modifications", "Ne rien changer"], cx)) else { return };
+                if answer.await != Ok(0) {
+                    return;
+                }
+            }
+            let done = match late {
+                Ok(_) => cx.background_executor().spawn(async move { crate::git::restore(&root, &before, &picked).map(|_| picked) }).await,
+                Err(e) => Err(e),
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 match done {
                     Ok(picked) => {
@@ -2064,8 +2085,14 @@ impl ClaudeSession {
                 div().border_t_1().border_color(border).px(r(14.)).py(r(8.)).text_size(r(14.)).child(markdown(("claude-plan", ix), text_of(&input["plan"]), window, cx)).into_any_element()
             } else {
                 let lines = details(name, input, result.as_ref().map(|r| r.0.as_str()));
-                let lines = if lines.is_empty() && pending { vec![(' ', summary(name, input, &root))] } else { lines };
-                self.render_lines(lines, cx).into_any_element()
+                if pending {
+                    // What you allow, in full: the file's whole path, then every line.
+                    let file = edited_file(name, input).map(|f| (' ', f.display().to_string()));
+                    let lines = file.into_iter().chain(lines).collect();
+                    div().id(SharedString::from(format!("tool-ask-{ix}"))).max_h(r(360.)).overflow_y_scroll().child(self.render_lines(lines, true, cx)).into_any_element()
+                } else {
+                    self.render_lines(lines, false, cx).into_any_element()
+                }
             }
         });
         let (yes, no, why) = match () {
@@ -2162,7 +2189,7 @@ impl ClaudeSession {
                             this.undo(ix, Some(path4.clone()), window, cx);
                         }))),
                 });
-            v_flex().child(row).children(f.diff.clone().map(|lines| self.render_lines(lines, cx)))
+            v_flex().child(row).children(f.diff.clone().map(|lines| self.render_lines(lines, false, cx)))
         }).collect::<Vec<_>>();
         v_flex().flex_shrink_0().rounded(r(10.)).border_1().border_color(border).bg(fg.opacity(0.015)).overflow_hidden().child(head).children(rows)
     }
@@ -2259,11 +2286,12 @@ impl ClaudeSession {
     }
 
     /// Mono lines, `-`/`+` tinted as a diff; long outputs cut.
-    fn render_lines(&self, lines: Vec<(char, String)>, cx: &mut Context<Self>) -> Div {
-        const MAX: usize = 40;
+    /// `whole`: every line, wrapped; else the first ones, each cut to the width.
+    fn render_lines(&self, lines: Vec<(char, String)>, whole: bool, cx: &mut Context<Self>) -> Div {
+        let max = if whole { usize::MAX } else { 40 };
         let theme = cx.theme();
         let (muted, border, mono, red, green) = (theme.muted_foreground, theme.border, theme.mono_font_family.clone(), theme.red, theme.green);
-        let more = lines.len().saturating_sub(MAX);
+        let more = lines.len().saturating_sub(max);
         let empty = lines.iter().all(|l| l.1.trim().is_empty());
         v_flex()
             .border_t_1()
@@ -2273,17 +2301,18 @@ impl ClaudeSession {
             .text_size(r(12.))
             .when(empty, |d| d.child(div().px(r(12.)).text_color(muted).child("(rien en sortie)")))
             .when(!empty, |d| {
-                d.children(lines.into_iter().take(MAX).map(|(mark, text)| {
+                d.children(lines.into_iter().take(max).map(|(mark, text)| {
                     let (bg, color) = match mark {
                         '-' => (red.opacity(0.10), Some(red)),
                         '+' => (green.opacity(0.10), Some(green)),
                         _ => (gpui::transparent_black(), None),
                     };
                     h_flex()
+                        .items_start()
                         .px(r(12.))
                         .bg(bg)
                         .child(div().w(r(16.)).flex_shrink_0().text_color(color.unwrap_or(muted)).child(if mark == ' ' { String::new() } else { mark.to_string() }))
-                        .child(div().flex_1().min_w_0().truncate().child(if text.is_empty() { " ".to_string() } else { text }))
+                        .child(div().flex_1().min_w_0().when(!whole, |d| d.truncate()).child(if text.is_empty() { " ".to_string() } else { text }))
                 }))
             })
             .when(more > 0, |d| d.child(div().px(r(12.)).pt(r(4.)).text_color(muted).child(format!("… {more} lignes de plus"))))
@@ -2357,7 +2386,7 @@ impl ClaudeSession {
                             .child(h_flex().flex_1().min_w_0().child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(name.clone())).child(div().min_w_0().truncate().text_color(muted).child(format!("({})", summary(name, input, &root))))),
                     )
                     .children(first.map(|t| under(t, if refused { red } else { muted })))
-                    .when(open, |d| d.child(div().pl(r(22.)).child(self.render_lines(details(name, input, result.as_ref().map(|r| r.0.as_str())), cx))))
+                    .when(open, |d| d.child(div().pl(r(22.)).child(self.render_lines(details(name, input, result.as_ref().map(|r| r.0.as_str())), false, cx))))
                     .into_any_element()
             }
             Item::Turn { secs: s, usage } => line("✻", muted).text_color(muted).child(format!("{} · {} tokens · {}", secs(*s), tokens(usage.tokens()), usd(usage.cost))).into_any_element(),

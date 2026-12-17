@@ -13,6 +13,15 @@ use gpui::{
 
 use crate::{global_state::GlobalState, input::Selection, text::node::LinkMark, ActiveTheme};
 
+/// akolade: a text may come from anyone (a pull request's comment): only web and mail
+/// addresses open, a `file:` one would start the program it names.
+pub(super) fn open_link(url: &str, cx: &mut App) {
+    let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    if matches!(scheme.as_str(), "http" | "https" | "mailto") {
+        cx.open_url(url);
+    }
+}
+
 /// A inline element used to render a inline text and support selectable.
 ///
 /// All text in TextView (including the CodeBlock) used this for text rendering.
@@ -357,7 +366,7 @@ impl Element for Inline {
                         Self::link_for_position(&text_layout, &links, event.position)
                     {
                         cx.stop_propagation();
-                        cx.open_url(&link.url);
+                        open_link(&link.url, cx);
                     }
                 }
             });

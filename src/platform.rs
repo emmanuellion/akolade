@@ -18,6 +18,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // An npm program's .cmd calls `node`: cmd.exe would look in the current folder (the
+        // project's) before PATH, and run a node.cmd shipped with it.
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     cmd
 }
@@ -187,8 +190,8 @@ pub fn trash(path: &Path) -> Result<(), String> {
     {
         // The Recycle Bin, through .NET: no extra program, and "Restore" works.
         let kind = if path.is_dir() { "DeleteDirectory" } else { "DeleteFile" };
-        let quoted = path.display().to_string().replace('\'', "''");
-        let script = format!("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::{kind}('{quoted}', 'OnlyErrorDialogs', 'SendToRecycleBin')");
+        let quoted = crate::workspace::shell_quote(&path.display().to_string());
+        let script = format!("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::{kind}({quoted}, 'OnlyErrorDialogs', 'SendToRecycleBin')");
         let out = command("powershell.exe").args(["-NoProfile", "-Command", &script]).output().map_err(|e| e.to_string())?;
         if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
     }

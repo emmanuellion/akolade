@@ -401,9 +401,20 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// One word for the terminal's shell, whatever it holds: PowerShell on Windows
-/// (`''` inside), a POSIX shell elsewhere (`'\''` inside).
+/// (a quote doubled inside), a POSIX shell elsewhere (`'\''` inside).
 pub fn shell_quote(s: &str) -> String {
-    if cfg!(windows) { format!("'{}'", s.replace('\'', "''")) } else { format!("'{}'", s.replace('\'', r"'\''")) }
+    if !cfg!(windows) {
+        return format!("'{}'", s.replace('\'', r"'\''"));
+    }
+    // PowerShell takes the curly ones for quotes too: "L’application.py".
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out + "'"
 }
 
 /// Code blocks of a preview that get syntax colors. gpui-component compiles the
@@ -3834,6 +3845,7 @@ mod tests {
         let quoted = shell_quote("l'outil; calc; '.py");
         if cfg!(windows) {
             assert_eq!(quoted, "'l''outil; calc; ''.py'"); // PowerShell: '' is a quote inside quotes
+            assert_eq!(shell_quote("L’a‘b‚c‛d"), "'L’’a‘‘b‚‚c‛‛d'");
         } else {
             assert_eq!(quoted, "'l'\\''outil; calc; '\\''.py'");
             let echoed = crate::platform::command("sh").arg("-c").arg(format!("printf %s {quoted}")).output().unwrap();

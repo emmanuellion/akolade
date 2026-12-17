@@ -438,7 +438,7 @@ fn new_pr_info(root: &Path) -> Result<(String, String, String, String), String> 
 /// Pushes the branch, then creates the PR; returns its address.
 fn create(host: Host, program: &Path, root: &Path, branch: &str, title: &str, body: &str, base: &str, draft: bool) -> Result<String, String> {
     // The branch named in the dialog, not whatever is checked out by now.
-    git(root, &["push", "-u", "origin", branch])?;
+    git(root, &["push", "-u", "origin", &format!("refs/heads/{branch}")])?;
     // `--flag=value`: a title starting with "-" is never taken for an option.
     let (title, base) = (format!("--title={title}"), format!("--base={base}"));
     let mut args: Vec<String> = match host {

@@ -443,6 +443,19 @@ pub fn offset_at(text: &str, (line, col): (u32, u32)) -> usize {
     start + line_text.len()
 }
 
+/// These run the project's own code: only in a trusted folder.
+fn runs_project_code(program: &str) -> bool {
+    matches!(
+        program,
+        "ruby-lsp" // Gemfile
+            | "graphql-lsp" | "svelteserver" | "vue-language-server" // JS configs and plugins
+            | "rust-analyzer" | "zls" // build.rs, proc macros, build.zig
+            | "jdtls" | "kotlin-language-server" | "csharp-ls" // Gradle and MSBuild files
+            | "elixir-ls" | "sourcekit-lsp" // mix.exs, Package.swift
+            | "terraform-ls" // the providers in .terraform/
+    )
+}
+
 /// A crashed server is started again after this delay, not on every keystroke.
 const RESTART_DELAY: Duration = Duration::from_secs(10);
 
@@ -477,14 +490,16 @@ impl Servers {
         if self.crashed.borrow().get(&key).is_some_and(|t| t.elapsed() < RESTART_DELAY) {
             return None; // our own completion meanwhile
         }
-        // These run the project's own code (ruby-lsp its Gemfile, graphql-lsp a JS config,
-        // rust-analyzer build.rs and proc macros, jdtls and kotlin's Gradle files, elixir-ls
-        // mix.exs): only in a trusted folder.
-        if matches!(server.program, "ruby-lsp" | "graphql-lsp" | "rust-analyzer" | "jdtls" | "kotlin-language-server" | "elixir-ls") && !crate::trust::is_trusted(root) {
+        let trusted = crate::trust::is_trusted(root);
+        if runs_project_code(server.program) && !trusted {
             return None;
         }
         let program = self.find(server)?;
         let options = server.init.map_or(Value::Null, |init| init(&program));
+        // Not told where its TypeScript is, such a server loads the project's copy.
+        if server.init.is_some() && options.is_null() && !trusted {
+            return None;
+        }
         let client = Client::start(&program, server.args, options, root, self.problems.clone(), server.program).ok()?;
         self.running.borrow_mut().insert(key, client.clone());
         Some(client)

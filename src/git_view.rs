@@ -434,7 +434,7 @@ impl GitView {
         // First push of a branch: publish it on origin.
         let (args, done): (Vec<String>, _) = match &s.status.upstream {
             Some(_) => (vec!["push".into()], "Commits envoyés."),
-            None => (vec!["push".into(), "-u".into(), "origin".into(), s.status.branch.clone()], "Branche publiée sur origin."),
+            None => (vec!["push".into(), "-u".into(), "origin".into(), format!("refs/heads/{}", s.status.branch)], "Branche publiée sur origin."),
         };
         self.run("push", Some(done), move |root| git::git(root, &args.iter().map(String::as_str).collect::<Vec<_>>()), window, cx);
     }

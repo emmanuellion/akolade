@@ -155,7 +155,7 @@ Ouvrir un projet ne doit jamais exécuter son code. Or beaucoup d'outils le font
 
 Un dossier ouvert pour la première fois est donc en **mode restreint**, signalé dans la barre d'état. Dans ce mode :
 
-- ESLint, Clippy et les serveurs de langage qui exécutent le code ou la configuration du projet (Rust, Java, Kotlin, Elixir, Ruby, GraphQL) sont en pause.
+- ESLint, Clippy et les serveurs de langage qui exécutent le code ou la configuration du projet (Rust, Java, Kotlin, C#, Swift, Zig, Elixir, Ruby, Svelte, Vue, GraphQL, Terraform) sont en pause.
 - Les programmes fournis par le projet (`node_modules/.bin/…`) ne sont jamais lancés à la place des vôtres.
 - Git se met en pause si le dépôt configure une commande (hooks, filtres, `core.fsmonitor`, `core.sshCommand`…). Un dépôt cloné normalement fonctionne sans rien demander.
 - Claude Code, les tests, les scripts, Prettier et l'audit des dépendances demandent votre accord avant de démarrer.

@@ -82,13 +82,16 @@ fn risky_key(name: &str) -> bool {
     let (section, rest) = name.split_once('.').unwrap_or((&name, ""));
     let last = name.rsplit('.').next().unwrap_or_default();
     match section {
-        "core" => matches!(rest, "fsmonitor" | "hookspath" | "sshcommand" | "pager" | "editor" | "askpass" | "gitproxy"),
+        "core" => matches!(rest, "fsmonitor" | "hookspath" | "sshcommand" | "pager" | "editor" | "askpass" | "gitproxy" | "alternaterefscommand"),
         "filter" | "include" | "includeif" | "uploadpack" => true,
         "diff" | "merge" => rest == "external" || matches!(last, "textconv" | "command" | "driver"),
         "credential" => last == "helper",
-        "gpg" => last == "program",
+        "gpg" => matches!(last, "program" | "defaultkeycommand"),
         "sequence" => rest == "editor",
-        "remote" => matches!(last, "uploadpack" | "receivepack"),
+        "remote" => matches!(last, "uploadpack" | "receivepack" | "vcs"),
+        // `ext::<command>` addresses.
+        "protocol" => last == "allow",
+        "submodule" => last == "update",
         _ => false,
     }
 }
@@ -96,6 +99,11 @@ fn risky_key(name: &str) -> bool {
 /// The first such setting (or hook) of the repository holding `root`; looked
 /// for once per folder (only the user's own git can change them afterwards).
 fn risky(root: &Path) -> Option<String> {
+    risky_below(root, None)
+}
+
+/// `above`: the top folder of the repository whose submodule `root` should be.
+fn risky_below(root: &Path, above: Option<&Path>) -> Option<String> {
     static SEEN: Mutex<BTreeMap<PathBuf, Option<String>>> = Mutex::new(BTreeMap::new());
     if let Some(found) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(root) {
         return found.clone();
@@ -104,14 +112,27 @@ fn risky(root: &Path) -> Option<String> {
         let out = crate::platform::command("git").args(args).current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
+    let top = read(&["rev-parse", "--show-toplevel"]).map(|o| PathBuf::from(o.trim()));
+    // Not a repository of its own: git climbed back to the one above, already looked at.
+    if above.is_some() && top.as_deref() == above {
+        return None;
+    }
     // `git config` runs no command; `--includes`: a setting hidden in an included file counts too.
-    let setting = read(&["config", "--local", "--includes", "--name-only", "--list"]).and_then(|names| names.lines().find(|n| risky_key(n)).map(str::to_string));
+    // `--worktree`: `.git/config.worktree`, which `--local` does not read.
+    let setting = ["--local", "--worktree"].into_iter().filter_map(|scope| read(&["config", scope, "--includes", "--name-only", "--list"])).find_map(|names| names.lines().find(|n| risky_key(n)).map(str::to_string));
     // Hooks run on commit, checkout, merge… from the Git tool (the samples git creates don't).
     let hook = || {
         let dir = read(&["rev-parse", "--git-path", "hooks"])?;
         std::fs::read_dir(root.join(dir.trim())).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !n.ends_with(".sample") && !n.starts_with('.')).map(|n| format!("hook {n}"))
     };
-    let found = setting.or_else(hook);
+    // `git status` also runs inside the submodules, each with its own config.
+    let submodule = || {
+        let top = top.as_ref()?;
+        let index = read(&["ls-files", "--stage", "-z", "--full-name", "--", ":/"])?;
+        let mut paths = index.split('\0').filter_map(|l| Some(l.strip_prefix("160000 ")?.split_once('\t')?.1));
+        paths.find_map(|p| Some(format!("{p} : {}", risky_below(&top.join(p), Some(top))?)))
+    };
+    let found = setting.or_else(hook).or_else(submodule);
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf(), found.clone());
     found
 }
@@ -135,7 +156,9 @@ fn exec(root: &Path, args: &[&str], input: Option<String>, locks: bool, index: O
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         // Paths are file names, not globs: "app/[id]/page.tsx" must not match "app/i/page.tsx".
-        .env("GIT_LITERAL_PATHSPECS", "1")
+        // Not for `stash`, which cleans the new files it took with a pathspec of its own (`:/`),
+        // nor `check-ignore`, which refuses it (and takes its paths as they are).
+        .env("GIT_LITERAL_PATHSPECS", if args.iter().any(|a| matches!(*a, "stash" | "check-ignore")) { "0" } else { "1" })
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -154,7 +177,7 @@ fn exec(root: &Path, args: &[&str], input: Option<String>, locks: bool, index: O
         child.wait_with_output()
     });
     let out = spawned.map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("git introuvable ({e}) : installez-le (xcode-select --install)."),
+        std::io::ErrorKind::NotFound => format!("git introuvable ({e}) : installez-le ({}).", crate::tools::os("xcode-select --install", "winget install --id Git.Git")),
         _ => format!("impossible de lancer git ({e})."),
     })?;
     if out.status.success() {
@@ -526,21 +549,53 @@ pub fn tree_diff(root: &Path, before: &str, after: &str, path: &str) -> String {
     git(root, &["diff", "--no-ext-diff", "--no-color", "--relative", before, after, "--", path]).unwrap_or_else(|e| e)
 }
 
+/// Those of `paths` (from `root`) that the .gitignore files of the snapshot `tree` leave
+/// out: the snapshot does not have them, yet they may have been there all along.
+fn ignored_in(root: &Path, tree: &str, paths: &[&str]) -> Result<std::collections::HashSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let top = toplevel(root).ok_or("dépôt introuvable")?;
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?.trim_end_matches('\n').to_string();
+    let repo = git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let names = git(&top, &["ls-tree", "-r", "-z", "--name-only", tree])?;
+    let rules: Vec<&str> = names.split('\0').filter(|p| p.rsplit('/').next() == Some(".gitignore")).collect();
+    // Those rules alone, in an empty folder: the project's may have changed since.
+    let dir = std::env::temp_dir().join(format!("akolade-ignore-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let found = with_index(&top, |index| {
+        exec(&top, &["read-tree", tree], None, true, Some(index))?;
+        let to = format!("--prefix={}/", dir.display());
+        exec(&top, &["checkout-index", "-f", "-z", "--stdin", &to], Some(rules.join("\0")), true, Some(index))?;
+        let input: Vec<String> = paths.iter().map(|p| format!("{prefix}{p}")).collect();
+        match exec(&dir, &["--git-dir", repo.trim(), "--work-tree", ".", "check-ignore", "--no-index", "-z", "--stdin"], Some(input.join("\0")), false, None) {
+            // Its exit code 1, saying nothing: none is ignored.
+            Err(e) if e.is_empty() => Ok(String::new()),
+            found => found,
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(found?.split('\0').filter_map(|p| p.strip_prefix(prefix.as_str())).filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
 /// Puts `files` (from `changed`) back as they are in the snapshot `tree`: those it
-/// did not have (A) are deleted.
+/// did not have (A) are deleted, but for the ones it ignored.
 pub fn restore(root: &Path, tree: &str, files: &[(char, String)]) -> Result<(), String> {
+    let added: Vec<&str> = files.iter().filter(|f| f.0 == 'A').map(|f| f.1.as_str()).collect();
+    let ignored = ignored_in(root, tree, &added)?;
+    // Before the others come back: "foo.rs" (A) and "Foo.rs" (D) may be one file on the disk.
+    for path in added.iter().filter(|p| !ignored.contains(**p)) {
+        match std::fs::remove_file(root.join(path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{path} : {e}")),
+            _ => {}
+        }
+    }
     let back: Vec<&str> = files.iter().filter(|f| f.0 != 'A').map(|f| f.1.as_str()).collect();
     if !back.is_empty() {
         with_index(root, |index| {
             exec(root, &["read-tree", tree], None, true, Some(index))?;
             exec(root, &["checkout-index", "-f", "-z", "--stdin"], Some(back.join("\0")), true, Some(index)).map(drop)
         })?;
-    }
-    for (_, path) in files.iter().filter(|f| f.0 == 'A') {
-        match std::fs::remove_file(root.join(path)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{path} : {e}")),
-            _ => {}
-        }
     }
     Ok(())
 }
@@ -718,6 +773,101 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repository in a fresh folder, with one commit.
+    fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("akolade-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let g = |args: &[&str]| git(&root, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.email", "t@e.st"]);
+        g(&["config", "user.name", "T"]);
+        g(&["config", "core.autocrlf", "false"]);
+        for (path, text) in files {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        g(&["add", "."]);
+        g(&["commit", "-qm", "init"]);
+        crate::platform::canonical(&root).unwrap()
+    }
+
+    #[test]
+    fn commands_hidden_in_a_worktree_config_or_a_submodule_are_found() {
+        if !installed() {
+            return;
+        }
+        // Set without `git()`: it would remember the folder as harmless.
+        let g = |root: &Path, args: &[&str]| assert!(crate::platform::command("git").args(args).current_dir(root).output().unwrap().status.success(), "{args:?}");
+        let make = |name: &str| {
+            let root = std::env::temp_dir().join(format!("akolade-risky-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            g(&root, &["init", "-q"]);
+            root
+        };
+        let clean = make("clean");
+        assert_eq!(risky(&clean), None);
+        let worktree = make("worktree");
+        g(&worktree, &["config", "extensions.worktreeConfig", "true"]);
+        std::fs::write(worktree.join(".git/config.worktree"), "[core]\n\tfsmonitor = cmd\n").unwrap();
+        assert_eq!(risky(&worktree).as_deref(), Some("core.fsmonitor"));
+        let parent = make("parent");
+        std::fs::create_dir_all(parent.join("sub")).unwrap();
+        g(&parent.join("sub"), &["init", "-q"]);
+        g(&parent.join("sub"), &["-c", "user.name=T", "-c", "user.email=t@e.st", "commit", "-q", "--allow-empty", "-m", "s"]);
+        g(&parent.join("sub"), &["config", "core.fsmonitor", "cmd"]);
+        g(&parent, &["add", "sub"]);
+        assert_eq!(risky(&parent).as_deref(), Some("sub : core.fsmonitor"));
+        // A submodule's folder without its repository: git climbs back, no endless loop.
+        let empty = make("empty");
+        std::fs::create_dir_all(empty.join("sub")).unwrap();
+        g(&empty, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub"]);
+        assert_eq!(risky(&empty), None);
+        for root in [clean, worktree, parent, empty] {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn undoing_spares_what_was_ignored_and_a_rename_of_case() {
+        if !installed() {
+            return;
+        }
+        let root = repo("undo", &[(".gitignore", ".env\ndata/\n"), ("Foo.rs", "foo\n"), ("a.rs", "a\n")]);
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/db"), "rows").unwrap();
+        let before = snapshot(&root).unwrap();
+        // The turn: rules dropped, a file made, one renamed in its case only.
+        std::fs::write(root.join(".gitignore"), "\n").unwrap();
+        std::fs::write(root.join("new.rs"), "new\n").unwrap();
+        git(&root, &["mv", "Foo.rs", "foo.rs"]).unwrap();
+        let files = changed(&root, &before, &snapshot(&root).unwrap()).unwrap();
+        assert!(files.contains(&('A', ".env".into())), "{files:?}");
+        restore(&root, &before, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(".env")).unwrap(), "SECRET=1\n", "there before: kept");
+        assert!(root.join("data/db").exists() && !root.join("new.rs").exists());
+        assert_eq!(std::fs::read_to_string(root.join("Foo.rs")).unwrap(), "foo\n");
+        assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), ".env\ndata/\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_stash_takes_the_new_files_and_gives_them_back() {
+        if !installed() {
+            return;
+        }
+        let root = repo("stash", &[("a", "a\n")]);
+        std::fs::write(root.join("a"), "b\n").unwrap();
+        std::fs::write(root.join("new"), "n\n").unwrap();
+        git(&root, &["stash", "push", "--include-untracked", "-m", "s"]).unwrap();
+        assert!(!root.join("new").exists());
+        git(&root, &["stash", "pop"]).unwrap();
+        assert!(root.join("new").exists() && std::fs::read_to_string(root.join("a")).unwrap() == "b\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn status_reads_branch_counts_and_changes() {
